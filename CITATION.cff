@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "overleaf-sync-now: stop AI coding agents from overwriting Overleaf web edits with a stale local Dropbox copy"
-version: "0.5.2"
-date-released: "2026-11-07"
+version: "0.6.0"
+date-released: "2026-12-25"
 authors:
   - family-names: Han
     given-names: Lu
@@ -15,13 +15,12 @@ abstract: >
   (GET /project/{id}/updates) and downloads the project zip
   (GET /project/{id}/download/zip) only when a web-origin change has
   actually occurred, then writes only the files whose contents differ.
-  AI coding agents (Claude Code, OpenAI Codex CLI) always edit the latest
-  version of a LaTeX paper instead of a stale local copy lagging 10–20
-  minutes behind Overleaf's polling-based sync. Includes PreToolUse hooks
-  for Claude Code and Codex CLI, a Playwright-managed browser login flow that works
-  around Chrome 127+ App-Bound Encryption, a recent-mtime guard that
-  prevents clobbering in-progress local saves, and sandbox-block detection
-  for restricted shells (Codex CLI, CI runners).
+  AI coding agents (Claude Code, OpenAI Codex CLI) then edit the current
+  version of a LaTeX paper instead of a local copy that can lag minutes
+  behind Overleaf. Includes PreToolUse hooks for Claude Code and Codex CLI
+  that block an edit when it would overwrite newer text, backups of every
+  replaced file, detection of web edits that a Dropbox save has overwritten,
+  and a browser login that works on every platform.
 keywords:
   - overleaf
   - latex

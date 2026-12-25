@@ -20,6 +20,9 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 from overleaf_sync_now import cli  # noqa: E402
 
@@ -106,6 +109,63 @@ class MainArgTests(unittest.TestCase):
                 self.assertIsNone(code)
                 self.assertEqual(self.calls, [(argv[0], list(argv[1:]))])
 
+    def test_an_unquoted_path_with_a_space_runs_nothing(self):
+        for argv in (("sync", "--force", "/x/Paper", "2/main.tex"), ("diff", "main.tex", "refs.bib"),
+                     ("status", "--quick", "My", "Paper"), ("doctor", "My", "Paper"),
+                     ("link", "a" * 24, "My", "Paper"), ("sync", "--force", "")):
+            with self.subTest(argv=argv):
+                self.calls.clear()
+                code, _, err = self._main(*argv)
+                self.assertEqual((code, self.calls), (2, []))
+                self.assertIn("quotes", err)
+
+    def test_text_that_the_console_lacks_is_printed_escaped(self):
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="cp1252")
+        self.sentinels["diff"] = lambda args: print("x \u2264 y in \u8bba\u6587, caf\u00e9")
+        with mock.patch.dict(cli.COMMANDS, self.sentinels), mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(sys, "argv", ["overleaf-sync-now", "diff"]):
+            cli.main()
+        out.flush()
+        self.assertEqual(raw.getvalue().strip(), rb"x \u2264 y in \u8bba\u6587, caf" + b"\xe9")
+
+    def test_the_hook_answers_in_utf_8_whatever_the_code_page_is(self):
+        raw = io.BytesIO()
+        err = io.TextIOWrapper(raw, encoding="cp1252")
+        text = "caf\u00e9.tex in \u8bba\u6587"
+        self.sentinels["hook"] = lambda args: print(text + " \udcff", file=sys.stderr)
+        with mock.patch.dict(cli.COMMANDS, self.sentinels), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(sys, "argv", ["overleaf-sync-now", "hook"]):
+            cli.main()
+        err.flush()
+        self.assertEqual(raw.getvalue().decode("utf-8").strip(), text + r" \udcff")
+
+    def test_failures_outside_a_command_end_without_a_traceback(self):
+        for error, name, expected, text in (
+                (KeyboardInterrupt(), "sync", 130, "Cancelled"),
+                (PermissionError(1, "Operation not permitted"), "link", 1, "outside the sandbox"),
+                (PermissionError(1, "Operation not permitted"), "diff", 2, "outside the sandbox")):
+            with self.subTest(error=error, name=name):
+                self.sentinels[name] = mock.Mock(side_effect=error)
+                code, _, err = self._main(name)
+                self.assertEqual(code, expected)
+                self.assertIn(text, err)
+
+    @unittest.skipUnless(os.name == "posix", "closed pipes look different on Windows")
+    def test_a_reader_that_stops_early_is_no_error(self):
+        code = ("import sys; from overleaf_sync_now import cli\n"
+                "cli.COMMANDS['diff'] = lambda args: [print('x' * 99) for _ in range({})]\n"
+                "sys.argv = ['overleaf-sync-now', 'diff']; cli.main()")
+        for lines in (20000, 1):  # fails in the command, and at the last flush
+            with self.subTest(lines=lines):
+                read, write = os.pipe()
+                os.close(read)
+                proc = subprocess.run([sys.executable, "-c", code.format(lines)], stdout=write,
+                                      stderr=subprocess.PIPE, text=True, timeout=120,
+                                      env={**os.environ, "PYTHONPATH": str(ROOT / "src")})
+                os.close(write)
+                self.assertEqual((proc.returncode, proc.stderr), (141, ""))
+
     def test_hook_ignores_its_arguments(self):
         for extra in ([], ["--help"], ["--anything"], ["--quiet"], ["-h"]):
             with self.subTest(extra=extra):
@@ -165,8 +225,8 @@ class StatusQuickTests(unittest.TestCase):
     even through the project lookup of a folder that still needs auto-link."""
 
     NAMES = ("CACHE_DIR", "CACHE_FILE", "STATE_FILE", "VERSIONS_FILE", "INDEX_FILE",
-             "WEB_REMOVED_FILE", "_VALIDATION_FILE", "_try_login_profile", "_try_rookiepy",
-             "_try_browser_cookie3", "_try_playwright_profile", "_print_install_health")
+             "WEB_REMOVED_FILE", "_VALIDATION_FILE", "_browser_cookie_candidates",
+             "_print_install_health")
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -181,9 +241,7 @@ class StatusQuickTests(unittest.TestCase):
         cli.WEB_REMOVED_FILE = data / "web-removed.json"
         cli._VALIDATION_FILE = data / ".validated-at"
         self.calls = []
-        for name in ("_try_rookiepy", "_try_browser_cookie3", "_try_playwright_profile"):
-            setattr(cli, name, lambda _n=name: self.calls.append(_n))
-        cli._try_login_profile = lambda: None
+        cli._browser_cookie_candidates = lambda: self.calls.append("browsers") or []
         cli._print_install_health = lambda: None
         self.folder = base / "Dropbox" / "Apps" / "Overleaf" / "Not Linked Yet"
         self.folder.mkdir(parents=True)
@@ -208,7 +266,7 @@ class StatusQuickTests(unittest.TestCase):
 
     def test_full_status_still_walks_the_browsers(self):
         out = self._status()
-        self.assertIn("_try_rookiepy", self.calls)
+        self.assertIn("browsers", self.calls)
         self.assertIn("Cookie auth: INVALID", out)
 
 

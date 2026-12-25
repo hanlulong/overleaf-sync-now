@@ -14,6 +14,11 @@ Run with: python -m unittest discover tests
 import pathlib
 import re
 import unittest
+from unittest import mock
+
+import _env  # noqa: F401
+
+from overleaf_sync_now import cli
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SKILL = ROOT / "src" / "overleaf_sync_now" / "SKILL.md"
@@ -55,6 +60,22 @@ class SkillMdTests(unittest.TestCase):
     def test_size_budget(self):
         # About 2.3k tokens today; fail well before the ~5k re-attach budget.
         self.assertLess(len(self.text.encode("utf-8")), 14000)
+
+    def test_the_access_messages_lead_to_the_right_row(self):
+        section = self.body.split("## When the hook blocks")[1].split("\n## ")[0]
+        rows = [line.split("|")[1:3] for line in section.splitlines() if line.startswith("| `")]
+
+        def advice(error):
+            text = f"[overleaf-sync-now] {error}"
+            return [what for key, what in rows if any(k in text for k in re.findall(r"`([^`]+)`", key))]
+        with mock.patch.object(cli, "_load_cache", lambda: None):
+            for state, login in (("invalid", True), ("ok", False)):
+                with mock.patch.object(cli, "_check_cookies", lambda *a, state=state, **kw: (state, None)):
+                    found = advice(cli._access_error("a" * 24, 403, "/updates"))
+                self.assertEqual(len(found), 1, state)
+                self.assertEqual("Ask the user to run `overleaf-sync-now login`" in found[0], login, state)
+                self.assertEqual("don't run `login`" in found[0], not login, state)
+        self.assertEqual(len(advice(cli.ProjectNotFound("a" * 24))), 1)
 
     def test_ownership_marker_for_install(self):
         # install/uninstall only replace a skill folder whose SKILL.md says this.

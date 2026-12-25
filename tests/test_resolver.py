@@ -21,6 +21,9 @@ import zipfile
 # Tests run against the in-repo source without installation.
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 from overleaf_sync_now import cli  # noqa: E402
 
@@ -87,7 +90,7 @@ class ResolverTests(unittest.TestCase):
 
 
 class IndexMigrationTests(unittest.TestCase):
-    """Layer 1 migration: a v1-shape file on disk must be treated as expired,
+    """A v1-shape file on disk must be treated as expired,
     not crash the loader. The rewrite picks up via _refresh_projects_records,
     which we don't network-test here; we just verify the load path returns []
     for v1 instead of trying to interpret it as v2."""
@@ -109,10 +112,10 @@ class IndexMigrationTests(unittest.TestCase):
         }))
         self.assertEqual(cli._load_cached_projects_records(), [])
 
-    def test_v2_format_round_trips(self):
+    def test_current_format_round_trips(self):
         records = [_rec("a" * 24, "Paper")]
         cli.INDEX_FILE.write_text(json.dumps({
-            "version": 2,
+            "version": cli.INDEX_FORMAT_VERSION,
             "ts": 9999999999,
             "projects": records,
         }))
@@ -125,8 +128,12 @@ class IndexMigrationTests(unittest.TestCase):
         self.assertEqual(cli._load_cached_projects_records(), [])
 
 
+def _fingerprint_hits(folder, updates):
+    return cli._count_pathname_hits(folder, cli._collect_recent_dbx_pathnames(updates))
+
+
 class FingerprintTests(unittest.TestCase):
-    """Layer 6a/6b fingerprint helper: counts dropbox-origin pathnames that
+    """The fingerprint: how many recent dropbox-origin pathnames
     map to existing local files."""
 
     def setUp(self):
@@ -145,7 +152,7 @@ class FingerprintTests(unittest.TestCase):
         # Zero is "no signal", not "negative signal" — caller treats as
         # indeterminate.
         updates = [{"meta": {}, "pathnames": ["main.tex"]}]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 0)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 0)
 
     def test_dropbox_entry_with_matching_local_file_counts(self):
         self._touch("main.tex")
@@ -153,7 +160,7 @@ class FingerprintTests(unittest.TestCase):
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": ["main.tex"],
         }]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 1)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 1)
 
     def test_dropbox_entry_with_no_matching_local_file_returns_zero(self):
         # The cross-folder dedupe bug fingerprint: project's recent dropbox
@@ -162,7 +169,7 @@ class FingerprintTests(unittest.TestCase):
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": ["someone_elses_paper.tex"],
         }]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 0)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 0)
 
     def test_subdirectory_paths_normalize(self):
         self._touch("chapters/intro.tex")
@@ -170,7 +177,7 @@ class FingerprintTests(unittest.TestCase):
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": ["chapters/intro.tex"],
         }]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 1)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 1)
 
     def test_caps_at_max_paths(self):
         # Make a lot of paths exist locally, then feed many. The function
@@ -181,7 +188,7 @@ class FingerprintTests(unittest.TestCase):
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": [f"f{i}.tex" for i in range(20)],
         }]
-        hits = cli._fingerprint_hits(self.folder, updates)
+        hits = _fingerprint_hits(self.folder, updates)
         self.assertLessEqual(hits, cli.FINGERPRINT_MAX_PATHS)
 
     def test_basename_fallback_for_renamed_files(self):
@@ -189,24 +196,24 @@ class FingerprintTests(unittest.TestCase):
         # project root historically (`Paper-New.tex`) was renamed/moved to a
         # subdirectory (`Archive/Paper-New.tex`). The historic /updates entry
         # still has the old root path, so direct-path check misses, but the
-        # basename still exists locally — Layer 6b should NOT warn.
+        # basename still exists locally: no warning.
         self._touch("Archive/Paper-New.tex")
         updates = [{
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": ["Paper-New.tex"],
         }]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 1)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 1)
 
     def test_basename_fallback_does_not_match_when_basename_absent(self):
         # The actual wrong-project case: project's recent files have basenames
-        # that don't appear ANYWHERE under the local folder. Layer 6b should
+        # that don't appear ANYWHERE under the local folder. The check should
         # still report 0 hits (warning fires).
         self._touch("main.tex")
         updates = [{
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": ["someone_elses_unique_filename.tex"],
         }]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 0)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 0)
 
     def test_basename_index_skips_dotdirs(self):
         # Don't wander into .git/, .vscode/, etc. when building the basename
@@ -216,7 +223,7 @@ class FingerprintTests(unittest.TestCase):
             "meta": {"origin": {"kind": "dropbox"}},
             "pathnames": ["target.tex"],
         }]
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 0)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 0)
 
     def test_only_first_n_dropbox_entries_inspected(self):
         # Older dropbox-origin entries beyond FINGERPRINT_RECENT_DBX_ENTRIES
@@ -237,7 +244,7 @@ class FingerprintTests(unittest.TestCase):
         })
         # Hits should only include "recent.tex" — ancient.tex's update is
         # past the bound. So we expect 1 (recent.tex), not 2.
-        self.assertEqual(cli._fingerprint_hits(self.folder, updates), 1)
+        self.assertEqual(_fingerprint_hits(self.folder, updates), 1)
 
 
 class MarkerTests(unittest.TestCase):
@@ -262,27 +269,27 @@ class MarkerTests(unittest.TestCase):
 
     def test_shared_level_detection(self):
         # A marker placed at .../Apps/Overleaf/ shadows every project. The
-        # detector flags this so find_linked_folder skips that marker.
-        self.assertTrue(cli._is_marker_at_shared_level(
+        # detector flags this so resolve_project skips that marker.
+        self.assertTrue(cli._is_shared_overleaf_folder(
             pathlib.Path("/home/user/Dropbox/Apps/Overleaf")))
-        self.assertTrue(cli._is_marker_at_shared_level(
+        self.assertTrue(cli._is_shared_overleaf_folder(
             pathlib.Path("C:/Users/u/Dropbox/Apps/Overleaf")))
         # Case-insensitive
-        self.assertTrue(cli._is_marker_at_shared_level(
+        self.assertTrue(cli._is_shared_overleaf_folder(
             pathlib.Path("/home/user/Dropbox/apps/overleaf")))
         # An actual project subfolder is fine, even if it happens to be
         # named "overleaf" itself.
-        self.assertFalse(cli._is_marker_at_shared_level(
+        self.assertFalse(cli._is_shared_overleaf_folder(
             pathlib.Path("/home/user/Dropbox/Apps/Overleaf/MyProject")))
         # Bare names (root, single-component) — not shared level.
-        self.assertFalse(cli._is_marker_at_shared_level(
+        self.assertFalse(cli._is_shared_overleaf_folder(
             pathlib.Path("/Overleaf")))
 
     def test_marker_old_format_still_resolvable(self):
         # An existing marker without metadata fields should still work.
         marker = self.folder / cli.PROJECT_MARKER
         marker.write_text(json.dumps({"project_id": "b" * 24}))
-        # We can't run find_linked_folder cleanly without the .../Apps/Overleaf/
+        # We can't run resolve_project cleanly without the .../Apps/Overleaf/
         # path, so just assert the JSON parses and project_id is read.
         data = json.loads(marker.read_text())
         self.assertEqual(data["project_id"], "b" * 24)
@@ -322,7 +329,7 @@ class ExtractRoundTripSkipTests(unittest.TestCase):
             cli.PROJECT_MARKER: json.dumps({"project_id": "b" * 24}),
             "main.tex": "hello",
         })
-        cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=0)
+        cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=0)
         # main.tex extracted...
         self.assertEqual((self.folder / "main.tex").read_text(), "hello")
         # ...but local marker preserved.
@@ -338,7 +345,7 @@ class FilePermsTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self._orig_cache_dir = cli.CACHE_DIR
-        cli.CACHE_DIR = pathlib.Path(self._tmp.name)
+        cli.CACHE_DIR = pathlib.Path(self._tmp.name) / "data"
 
     def tearDown(self):
         cli.CACHE_DIR = self._orig_cache_dir
@@ -350,37 +357,17 @@ class FilePermsTests(unittest.TestCase):
         mode = target.stat().st_mode & 0o777
         self.assertEqual(mode, 0o600, f"got {oct(mode)}")
 
-    def test_login_channel_file_gets_0o600(self):
-        # 0.5.2: `login` records its browser in browser-profile/ with the
-        # private-write helper, as SECURITY.md promises for <DATA_DIR>.
-        profile = cli.CACHE_DIR / "browser-profile"
-        profile.mkdir()
-        old_umask = os.umask(0o022)
-        try:
-            cli._record_profile_channel(profile, "msedge")
-        finally:
-            os.umask(old_umask)
-        target = profile / cli._PROFILE_CHANNEL_FILE
-        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(cli._profile_channels(profile)[0], "msedge")
-        self.assertEqual([p.name for p in profile.iterdir()], [cli._PROFILE_CHANNEL_FILE])
-
     def test_outside_data_dir_keeps_default_perms(self):
         # .overleaf-project markers in user folders must remain readable so
         # the local Dropbox client / Overleaf bridge can do whatever they
         # do. We only restrict files we own.
-        outside = pathlib.Path(self._tmp.name).parent / "marker.json"
+        outside = pathlib.Path(self._tmp.name) / "marker.json"
+        umask = os.umask(0o022)
         try:
             cli._atomic_write_text(outside, '{"x":1}')
-            mode = outside.stat().st_mode & 0o777
-            # Whatever the umask gave us, NOT 0o600.
-            self.assertNotEqual(mode, 0o600,
-                                "marker should not get 0o600 — it must stay readable")
         finally:
-            try:
-                outside.unlink()
-            except OSError:
-                pass
+            os.umask(umask)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o644, "it must stay readable")
 
 
 class IndexLookupTests(unittest.TestCase):
@@ -462,7 +449,7 @@ class ConcurrencyTests(unittest.TestCase):
 
         def worker():
             try:
-                cli._extract_files(zb, folder, paths=None, protect_recent_seconds=0)
+                cli._extract_files(zb, folder, paths=None, project_id="a" * 24, protect_recent_seconds=0)
             except Exception as e:
                 errors.append(e)
 
@@ -678,7 +665,7 @@ class SubfolderMarkerTests(unittest.TestCase):
         cli.VERSIONS_FILE.write_text(json.dumps({self.PID_A: 5}))
         updates = {"updates": [
             {"fromV": 5, "toV": 6, "pathnames": ["main.tex"],
-             "meta": {"origin": {"kind": "web"}, "end_ts": time.time() * 1000}},
+             "meta": {"origin": {"kind": "web"}, "end_ts": (time.time() - 600) * 1000}},
             {"fromV": 4, "toV": 5, "pathnames": ["main.tex"], "meta": {"end_ts": old * 1000}},
         ]}
         buf = io.BytesIO()
@@ -687,7 +674,7 @@ class SubfolderMarkerTests(unittest.TestCase):
             z.writestr("sections/intro.tex", "old intro")
         cli.fetch_updates = lambda pid: updates
         cli.download_zip = lambda pid: buf.getvalue()
-        cli.get_session = lambda force_refresh=False: None
+        cli.get_session = lambda: None
         payload = {"tool_name": "Edit",
                    "tool_input": {"file_path": str(self.sections / "intro.tex")},
                    "cwd": str(self.project)}
