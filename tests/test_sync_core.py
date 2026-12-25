@@ -1907,6 +1907,40 @@ class OverwrittenWebEditTests(SimTest):
         self.hook("Edit", "main.tex")
         self.assertEqual(known[0], [["main.tex"]])
 
+    def test_a_replaced_save_that_arrives_late_is_edited_on_the_web_after_the_next_check(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        self.assertEqual(self.hook("Read", "main.tex"), (0, ""))    # the copy here still has the sentence
+        self.later(400)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        said = self.hook("Read", "main.tex")[1]
+        self.assertIn("goes on", self.read("main.tex"))
+        self.assertNotIn("A web sentence.", self.read("main.tex"))  # and this pull replaced that copy
+        self.assertEqual((said + self.later_checks("main.tex")).count('"A web sentence."'), 1)
+
+    def test_it_is_no_loss_after_the_copy_here_has_arrived(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        self.assertEqual(self.hook("Read", "main.tex"), (0, ""))
+        self.dropbox("main.tex")
+        self.later(40)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)       # compare the two first
+        self.later(6)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.save("main.tex", "First sentence. Second sentence.\n")
+        self.later(5)
+        self.dropbox("main.tex")
+        self.later(400)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        said = self.hook("Read", "main.tex")[1]
+        self.assertIn("goes on", self.read("main.tex"))
+        self.assertNotIn("undone", said + self.later_checks("main.tex"))
+
     def test_a_replaced_save_that_was_put_back_on_purpose(self):
         self.replaced_by_a_pull()
         self.save("main.tex", self.MINE)
@@ -1914,6 +1948,144 @@ class OverwrittenWebEditTests(SimTest):
         self.dropbox("main.tex")
         self.assertEqual(self.later_checks("main.tex"), "")
         self.assertEqual(self.read("main.tex"), self.MINE)
+
+    def quick_saves(self, *call, **kw):
+        """Two saves of the agent, `call` is the one before the second; both are
+        still on their way when a pull replaces the second here."""
+        first = "First sentence. Second sentence. An agent sentence\n"
+        self.later(1)
+        self.save("main.tex", first)
+        self.later(6)
+        self.assertEqual(self.hook(*call, **kw), (0, ""))
+        self.save("main.tex", self.MINE)
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.later(40)
+        self.assertIn("changed on both sides", self.hook("Read", "main.tex")[1])
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(5)
+        self.ol.upload("main.tex", first)           # only now
+
+    def test_the_first_of_two_quick_saves_arrives_after_a_pull(self):
+        for call, command in ((("Edit", "main.tex"), None), (("Bash",), "sed -i s/a/b/ *.tex")):
+            with self.subTest(call=call):
+                self.quick_saves(*call, command=command)
+                self.later(40)
+                self.assertEqual(self.hook("Read", "b.tex"), (0, ""))
+                self.assertEqual((self.version(), self.read("main.tex")), (self.ol.version, self.WEB))
+                self.ol.upload("main.tex", self.MINE)
+                self.dropbox("main.tex")            # the pulled copy
+                self.assertEqual(self.later_checks("main.tex", "b.tex"), "")
+                self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (self.WEB, self.WEB))
+                self.later(3600)
+                self.ol.web("main.tex", self.FILES["main.tex"])
+                self.later(100)
+                self.assertEqual(self.hook("Edit", "main.tex")[0], 2)
+                self.hook("Read", "main.tex")
+
+    def test_the_first_of_two_quick_saves_arrives_and_is_edited_on_the_web(self):
+        self.quick_saves("Edit", "main.tex")
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+        self.assertIn("goes on", self.read("main.tex"))
+
+    def test_a_replaced_save_that_was_put_back_on_purpose_and_edited(self):
+        self.replaced_by_a_pull()
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # compare the two first
+        self.later(6)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.save("main.tex", self.MINE)
+        self.later(5)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.save("main.tex", self.MINE + "One more.\n")
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        self.assertEqual(self.later_checks("main.tex"), "")
+        self.assertEqual(self.read("main.tex"), self.MINE + "One more.\n")
+
+    def test_what_quick_saves_after_a_pull_take_out_is_no_loss(self):
+        self.replaced_by_a_pull()
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)
+        self.later(6)
+        self.hook("Read", "main.tex")
+        saves = ["First sentence. Second sentence. Then this.\n", "First sentence. Then this.\n", "Then this.\n"]
+        for text in saves:
+            self.later(5)
+            self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.save("main.tex", text)
+        for text in saves:
+            self.ol.upload("main.tex", text)
+            self.later(40)
+            self.assertEqual(self.hook("Read", "main.tex"), (0, ""))
+            self.assertEqual(self.read("main.tex"), saves[-1])
+
+    def test_a_late_save_after_a_pull_that_brought_an_earlier_text_back(self):
+        self.later(100)
+        self.ol.web("main.tex", self.WEB)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # pulled; Dropbox sends that copy
+        self.later(6)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        mine = self.WEB + "An agent sentence.\n"
+        self.save("main.tex", mine)
+        self.ol.web_append("main.tex", "Typed after the pull.")
+        self.later(5)
+        self.ol.upload("main.tex", self.WEB)
+        self.later(40)
+        self.assertIn('"Typed after the pull."', self.hook("Read", "main.tex")[1])
+        self.assertEqual(self.read("main.tex"), self.WEB)       # pulled once more
+        self.ol.upload("main.tex", mine)
+        self.later(40)
+        self.hook("Read", "b.tex")
+        self.assertEqual(self.read("main.tex"), self.WEB)
+
+    def test_a_late_save_of_a_file_that_was_left_for_later(self):
+        self.later(1)
+        self.save("main.tex", self.MINE)
+        self.ol.web("main.tex", self.WEB)
+        self.later(400)
+        self.ol.web_append("main.tex", "Still typing.")
+        self.later(5)
+        self.hook("Read", "b.tex")                  # main.tex is left, the version is the newest
+        self.assertEqual((self.version(), self.read("main.tex")), (self.ol.version, self.MINE))
+        self.later(100)
+        self.hook("Read", "main.tex")
+        self.assertIn("Still typing.", self.read("main.tex"))
+        self.ol.upload("main.tex", self.MINE)
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+
+    def test_few_and_only_recent_texts_are_noted(self):
+        late = self.data / "late.json"
+        late.write_text(json.dumps({"e" * 24: {"old.tex": {"d" * 64: [None, self.clock.now - 3600]}}}))
+        for i in range(30):
+            self.later(5)
+            self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.append("main.tex", f"Line {i}.")
+        self.assertEqual({key: {rel: len(texts) for rel, texts in entry.items()}
+                          for key, entry in json.loads(late.read_text()).items()},
+                         {PID: {"main.tex": cli.LATE_TEXTS_KEPT}})
+        self.assertLess(late.stat().st_size, 4000)
+        self.later(5)
+        self.hook("Edit", "main.tex")
+        self.patch("_update_json_map", self.refuse_late(cli._update_json_map))
+        self.later(5)
+        self.hook("Edit", "main.tex")               # the same text
+        self.later(1800)
+        self.append("b.tex", "Old.")
+        self.later(1800)
+        self.hook("Edit", "b.tex")                  # saved too long ago to be on its way
+
+    def refuse_late(self, update):
+        def change(path, *a):
+            self.assertNotEqual(path.name, "late.json")
+            return update(path, *a)
+        return change
 
     def test_a_pulled_copy_that_arrives_late_does_not_undo_newer_web_edits(self):
         self.later(100)

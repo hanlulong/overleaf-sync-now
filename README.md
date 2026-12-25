@@ -131,7 +131,7 @@ For deeper details, see [`docs/architecture.md`](docs/architecture.md).
 ## Known limitations
 
 - **Don't edit a file on overleaf.com while the agent is working on it: that edit can still be overwritten.** The hook checks just before the call. What is typed on overleaf.com between that check and the moment Overleaf has processed the agent's save is replaced, because Overleaf does not merge what arrives from Dropbox ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)). The same holds when the agent only reads the file and the hook pulls it, because Dropbox uploads the pulled copy as well. The gap is usually well under a minute, but it includes the time a permission prompt waits for you and any Dropbox delay. A later check usually finds the loss, saves the web version and reports it. It can miss one when
-  - several quick saves of the same file reach Overleaf late, after a pull has replaced them here;
+  - several quick saves of the same file reach Overleaf late, after a pull has replaced them here, and the hook did not see each of them (saves in your editor, or a script that saves a file more than once);
   - a co-author's and your own Dropbox save arrive within five minutes of each other (Overleaf's history shows them as one entry);
   - the save reaches Overleaf more than half an hour after the web edit.
 

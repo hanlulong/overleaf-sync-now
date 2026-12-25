@@ -1845,51 +1845,106 @@ def _told(report):
 
 
 def _late_file():
-    """{key: {path: [time, [[digest, version], ...]]}}: local texts that a pull
-    replaced, but that Dropbox may still bring to Overleaf, each with the version
-    from which web edits are at risk when it arrives there."""
+    """{key: {path: {digest: [version, time, arrived]}}}: texts that were saved here
+    and that Dropbox may still bring to Overleaf. `version` is the one the file was
+    synced with before a pull replaced the text here; None: no pull has yet.
+    `arrived` is Overleaf's version with that text, if it has come there since."""
     return pathlib.Path(CACHE_DIR) / "late.json"
 
 
-def _late_texts(key):
-    entry = _load_json_map(_late_file()).get(key)
-    return {p: e for p, e in entry.items() if isinstance(e, list) and len(e) == 2
-            and _fresh(e[0], DROPBOX_DELIVERY_SECONDS) and isinstance(e[1], list) and all(
-                isinstance(x, list) and len(x) == 2 and isinstance(x[0], str) and isinstance(x[1], int) for x in e[1])
-            } if isinstance(entry, dict) else {}
+LATE_TEXTS_KEPT = 20  # per file
 
 
-def _note_late_text(key, rel, content, version):
-    """A text that a pull replaces can still be on its way to Overleaf. When it
-    arrives there, it undoes the web edit that was pulled over it."""
+def _late_texts(key, data=None):
+    entry = (_load_json_map(_late_file()) if data is None else data).get(key)
+    texts = {p: {t: e for t, e in found.items() if isinstance(e, list) and len(e) == 3
+                 and isinstance(e[0], (int, type(None))) and _fresh(e[1], DROPBOX_DELIVERY_SECONDS)}
+             for p, found in entry.items() if isinstance(found, dict)} if isinstance(entry, dict) else {}
+    return {p: found for p, found in texts.items() if found}
+
+
+def _note_late_texts(key, digests, version=None, pulled=None, arrived=None):
+    """`digests`: {path: digest of the text that is here now}. With `version`, a
+    pull is about to replace it by the text `pulled`. The text can still be on its
+    way to Overleaf, and so can those that were here before it. When one of them
+    arrives there, it undoes the web edit that was pulled over it. `arrived`:
+    Overleaf's version with the text, when that has happened."""
+    now = time.time()
+
     def change(d):
-        entry, digest = _late_texts(key), _digest(rel, _as_overleaf_reads(content))
-        texts = entry.get(rel, (0, []))[1]
-        if digest not in (x[0] for x in texts):   # the first time counts: later web edits are at risk as well
-            texts = [*texts, [digest, version]][-20:]
-        d[key] = {**entry, rel: [time.time(), texts]}
+        for other in list(d):
+            d[other] = _late_texts(other, d)
+            if not d[other]:
+                del d[other]
+        entry = d.setdefault(key, {})
+        for rel, digest in digests.items():
+            texts = {t: [version, now, None] if e[0] is None and version is not None and arrived is None else e
+                     for t, e in entry.get(rel, {}).items() if t not in (digest, pulled)}
+            first = entry.get(rel, {}).get(digest, [None])[0]
+            if version is None or first is None:
+                first = version   # else the first time counts: later web edits are at risk as well
+            entry[rel] = dict([*texts.items(), (digest, [first, now, arrived])][-LATE_TEXTS_KEPT:])
     _update_json_map(_late_file(), change)
+
+
+def _note_local_saves(key, folder, stamps):
+    """Several quick saves of one file reach Overleaf one after the other, and a
+    pull sees only the last of them. So each call that may write a file notes the
+    text that it finds there. `stamps`: see _latex_snapshot."""
+    recent = [p for p, stamp in stamps.items() if stamp and _fresh(stamp[0] / 1e9, DROPBOX_DELIVERY_SECONDS)]
+    if not recent:
+        return
+    recent = sorted(recent, key=stamps.get, reverse=True)[:20]  # a command can name the whole project
+    noted, new = _late_texts(key), {}
+    for path, rel in _overleaf_names(key, folder, recent, {}).items():
+        try:
+            digest = _digest(rel, _as_overleaf_reads(_read_bytes(path))) if rel else None
+        except OSError:
+            continue
+        # A text that a pull had replaced and that is here again was put back on purpose.
+        if digest and noted.get(rel, {}).get(digest, [0])[0] is not None:
+            new[rel] = digest
+    if new:
+        _note_late_texts(key, new)
+
+
+def _newest_own_save(updates, rel, own_ids):
+    return next((u for u in updates if _is_own_save(u, own_ids) and rel in _edited_paths(u)), None)
 
 
 def _late_arrivals(project_id, key, folder, new, own_ids):
     """{path: version from which its web edits are at risk again}: files whose
     newest save of ours is a text that a pull has replaced here since."""
     out, questions = {}, HISTORY_MAX_QUESTIONS
-    for rel, (_, texts) in _late_texts(key).items():
-        texts = dict(reversed(texts))
-        u = next((u for u in new if _is_own_save(u, own_ids) and rel in _edited_paths(u)), None)
+    for rel, texts in _late_texts(key).items():
+        replaced = {digest: version for digest, (version, _, _) in texts.items() if version is not None}
+        u = _newest_own_save(new, rel, own_ids)
         try:
             here = _digest(rel, _as_overleaf_reads(_read_bytes(pathlib.Path(folder) / rel)))
         except OSError:
             continue
         # The same text here: somebody has put it back on purpose.
-        if u is None or here in texts or not questions:
+        if u is None or not replaced or here in replaced or not questions:
             continue
         got = fetch_doc_versions(project_id, rel, u.get("fromV"), u.get("toV"))
         questions = questions - 1 if got else 0  # no answer: don't wait for more
-        arrived = got and _digest(rel, got[1].encode("utf-8", "replace"))
-        if arrived in texts:
-            out[rel] = texts[arrived]
+        digest = _digest(rel, got[1].encode("utf-8", "replace")) if got else None
+        if digest in replaced:
+            out[rel] = replaced[digest]
+            _note_late_texts(key, {rel: digest}, replaced[digest], arrived=u.get("toV"))
+    return out
+
+
+def _arrived_late(key, paths, updates, own_ids):
+    """What _late_arrivals found at an earlier check, for those of `paths` of which
+    Overleaf has had no other save of ours since. The copy here still had the web
+    edits then, and Dropbox would have brought them back. A pull of the text that
+    Overleaf has now replaces that copy, too."""
+    late, out = _late_texts(key) if paths else {}, {}
+    for rel in paths & set(late):
+        u = _newest_own_save(updates, rel, own_ids) or {}
+        out.update({rel: version for version, _, arrived in late[rel].values()
+                    if None not in (version, arrived) and arrived == u.get("toV")})
     return out
 
 
@@ -2002,8 +2057,8 @@ def _find_overwritten(project_id, key, folder, updates, own_ids, ops, cached, wa
             try:
                 local_text = _read_bytes(local).decode("utf-8", "replace")
                 if not any(_undone(texts[0], texts[1], local_text)):
-                    # Still here, or put back; Dropbox will upload it. Unless the
-                    # next pull replaces this copy: then it has to be looked at again.
+                    # Still here, or put back; Dropbox will upload it. Unless a later
+                    # pull replaces this copy: then it has to be looked at again.
                     if name_now in unsettled:
                         done.pop(rel)
                     continue
@@ -2596,6 +2651,9 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
     # Once is enough, unless the call searches or compiles the whole project.
     report["left"] = sorted(p for p in left if p not in waiting or not wanted)
 
+    at_risk = {} if bootstrap else _arrived_late(key, known - set(left), updates, own_ids)
+    since.update({p: min(v, since.get(p, v)) for p, v in at_risk.items()})
+
     savers = _savers_in(project_id)
     if need_paths is not None:
         need_paths -= set(left)
@@ -2676,7 +2734,7 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
         _find_overwritten(project_id, key, folder, page or updates, own_ids, ops, checked_until, since, zip_bytes,
                           report, savers, version=latest_toV,
                           listed=min((u["fromV"] for u in updates if isinstance(u.get("fromV"), int)), default=0),
-                          unsettled={*left, *(report.get("protected") or ()), *(report.get("failed") or ())})
+                          unsettled={*late, *left, *(report.get("protected") or ()), *(report.get("failed") or ())})
     _learn_dropbox_ids(new, updates, own_ids, report)
     in_zip = report.pop("in_zip")
     _record_web_file_ops(project_id, folder, on_overleaf | in_zip,
@@ -3229,7 +3287,8 @@ def _extract_files(zip_bytes, folder, paths, protect_recent_seconds=PROTECT_RECE
                     # A copy that was pulled a moment ago goes to Overleaf, too.
                     if synced is not None and _is_latex_path(rel) and not arrived and (
                             unsent != "no" or _fresh(mtime, DROPBOX_DELIVERY_SECONDS)):
-                        _note_late_text(key, rel, old_content, (waiting or {}).get(rel, synced))
+                        _note_late_texts(key, {rel: _digest(rel, _as_overleaf_reads(old_content))},
+                                         (waiting or {}).get(rel, synced), pulled=web)
                         report["on_its_way"] = True
                     _note_pulled(key, [rel])
                 landed = _write_file(target, new_content, before)
@@ -6116,6 +6175,8 @@ def _cmd_hook(data, out):
         # False when the call only runs in this folder, or only reads from it.
         guarded = is_write and bool(entry["all"] or entry["written"])
         before = _latex_snapshot(folder, () if entry["all"] else entry["written"]) if guarded else None
+        if guarded:
+            _note_local_saves(key, folder, before)
         report, new_blocks, new_notes = _hook_refresh(key, entry, tool, guarded)
         found_notes += [(entry, text) for text in new_notes]
         names = _overleaf_names(key, folder, [*plan.shown, *plan.glimpsed, *entry["targets"]], report or {})

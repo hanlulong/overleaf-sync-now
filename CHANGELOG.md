@@ -33,9 +33,9 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   Dropbox uploads, so a web edit made while the agent works can still be lost; the
   tool reports that at a later check ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)).
   In three cases it said nothing: when the agent's save reached Overleaf while the
-  tool was downloading the project; when a pull had replaced a local save that
-  Dropbox then still uploaded, which was pulled again as if it came from another
-  computer; and when more than about 25 newer entries were in the history by the
+  tool was downloading the project; when a pull had replaced a local save, or
+  several quick ones, that Dropbox then still uploaded, which was pulled again as if
+  it came from another computer; and when more than about 25 newer entries were in the history by the
   time of the next check. This costs one or two more short requests after some pulls.
 
 ### Changed
