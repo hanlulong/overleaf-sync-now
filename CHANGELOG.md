@@ -88,7 +88,9 @@ with the folder's name, run `link` once more on each computer.
 - **A pull could undo what a co-author was typing.** The file it writes goes
   back to Overleaf through Dropbox and replaces the text there. A file that was
   edited on overleaf.com in the last 90 seconds is now left for later, unless
-  the agent is about to use that very file.
+  the agent is about to use that very file. This does not hold for `sync` by
+  hand, or when the whole project is compared (a first sync, the first check
+  after an upgrade, a long gap).
 - **An edit went through when the whole project had to be compared and the
   download failed.** It is now blocked after a long gap, and on a first sync
   that is too slow for the hook. After another download error on a first sync
@@ -102,7 +104,7 @@ with the folder's name, run `link` once more on each computer.
   time limit, and writes such as `sed -I`, one inside `echo "$(…)"`,
   `> My\ Paper/main.tex` or `cp a.tex "<project>/"` were not recognised. If a
   command does not show which file it writes, all LaTeX files of the project
-  are guarded.
+  are guarded. Known limitations in the README names the exceptions.
 - **An internal error in the hook let the edit through.** It now blocks an
   edit in an Overleaf folder.
 - **A command over several projects** (`cp a.tex Paper1/ && cp a.tex Paper2/`,
@@ -149,7 +151,8 @@ with the folder's name, run `link` once more on each computer.
 - `status` and `doctor` also check that the hook's command starts, report
   `disableAllHooks`, and give the real reason why a folder has no project.
   `Last sync` is the last time that everything was checked, not the last try.
-  (Before the first check after an upgrade, it is the time 0.5 recorded.)
+  Once `install` has been run after an upgrade, it is `never` until the first
+  check.
 - Without a login, the full instructions come once in ten minutes instead of
   with every file that is read. A blocked edit always has them.
 - Only LaTeX files are written into dot folders, and nothing into `.git`.
@@ -163,8 +166,9 @@ with the folder's name, run `link` once more on each computer.
 - On Windows, messages are written in UTF-8, so accented names reach the agent
   intact, and the Codex hook starts from a folder such as `O'Brien` or `R&D`.
 - One file that cannot be read, backed up or written no longer stops the pull
-  of the others, and a pull that was cut off leaves no temporary files in the
-  Dropbox folder.
+  of the others, and a pull that was cancelled leaves no temporary files in the
+  Dropbox folder. One that was killed can leave a hidden one, which a later
+  pull of that file removes.
 - A file named in another spelling (upper and lower case, accents) is guarded
   too when it was renamed or deleted on Overleaf, or saved here a moment ago.
 - Commands end with one line instead of a traceback when a folder is
