@@ -987,6 +987,19 @@ _PERL_S_RE, _RUBY_M_RE = (re.compile(
 # Code that goes through a folder writes files it does not name.
 _CODE_LISTS_RE = re.compile(
     r"\b(?:iterdir|listdir|scandir|readdir(?:Sync)?)\(|\.walk\(|glob\(\s{0,9}(['\"])[^'\"\n]{0,200}\*\1")
+# Code that copies whole folders, and a shell command in code that may do so.
+_CODE_COPIES_RE = re.compile(
+    r"\b(?:copytree|copy_tree|cpSync|copySync|cp_r|extractall|unpack_archive)\b|\brecursive\s{0,9}[=:]\s{0,9}(?:T\b|true)"
+    r"|[\"'`;&|]\s{0,9}(?:cp|gcp|rsync|ditto|tar|unzip|xcopy|robocopy|Copy-Item)[\"'`\s]", re.IGNORECASE)
+_CODE_COMMAND_RE = re.compile(
+    r"(?:cd|cp|gcp|mv|rm|mkdir|rsync|ditto|tar|unzip|xcopy|robocopy|(?:Copy|Move|Remove)-Item)\s", re.IGNORECASE)
+# Code that looks for the files that a document includes, r"\\input\{(.*?)\}", and
+# that writes files; code that asks for its arguments; code that copies a file.
+_CODE_INPUTS_RE = re.compile(r"(?:input|include|subfile)[)|\w?:]{0,40}(?:\\s[*+?]{0,2})?(?:\\\\?\{|\[\{\])")
+_CODE_FINDS_RE = re.compile(r"\b(?:findall|finditer|matchAll|g?regexpr|regmatches|str_match_all|str_extract_all)\b|\.scan\b")
+_CODE_WRITES_RE = re.compile(r"[\"'][wax]b?\+?[\"']|\bwrite|\bcopy|\brename|\.replace\(\w")
+_CODE_ARGS_RE = re.compile(r"\bargv\b|\bARGV\b|\bcommandArgs\b|\bargparse\b|\bfileinput\b|\$[1-9@]")
+_CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
 _AWK_STRING_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?')
 _AWK_PATTERN_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?|/(?:\\.|[^/\\\n])+/')
 _MACRO_RE = re.compile(r"\\[A-Za-z]+\*?(?:\[[^\[\]{}\n]*\])?\{[^{}\n]*\}")
@@ -1827,8 +1840,9 @@ class _Command:
                     name = re.split(r"[/\\:=]", text)[-1]
                     found += [folder / name] * (_is_latex_path(name) and not _is_pattern(arg))
                     others += [folder] * self.has_latex(folder)
+        given = [_plain(a) for a in args if _is_latex_path(a) and len(a) <= _MAX_PATH]
         for text in texts:
-            paths, sure = self.code(text, dirs)
+            paths, sure = self.code(text, dirs, given)
             found, known = found + paths, known and sure
         if inline:
             for folder in folders:
@@ -1873,15 +1887,21 @@ class _Command:
         return [t for path, found in self.scripts.items() for t in found
                 if path.name in words or path.stem in words or path.name.lower() == prog + "file"]
 
-    def code(self, text, dirs):
+    def code(self, text, dirs, args=()):
         """The existing LaTeX files named in program text or in names fed to a
         program, and whether it names no other (`f"{name}.tex"`)."""
         self.turns += len(text) // _MAX_PATH
         if self.turns > _MAX_TURNS:
             return [], False
+        included = all(r.search(text) for r in (_CODE_INPUTS_RE, _CODE_FINDS_RE, _CODE_WRITES_RE))
         text, modes = _CODE_MODE_RE.subn(r"\1", _MACRO_RE.sub(" ", text))
-        found, known, dirs = {}, not modes and not _CODE_LISTS_RE.search(text), list(dirs)
+        found, known, dirs = {}, not (modes or included or _CODE_LISTS_RE.search(text)), list(dirs)
         strings = list(dict.fromkeys(m.group(2) for m in itertools.islice(_CODE_FOLDER_RE.finditer(text), 200)))
+        copies, asks = _CODE_COPIES_RE.search(text), _CODE_ARGS_RE.search(text)
+        given = () if asks else set(map(self.plain_path, dirs))   # folders that it was only started with
+        for command in [s for s in strings if _CODE_COMMAND_RE.match(s)]:   # `os.system("cp -R new/ tables/")`
+            words = dict.fromkeys(re.split(r"[\s;&|()]+", command))
+            strings += [w for w in words if w[:1] not in ("-", "") and w not in strings]
         above = [d.parent for d in self.dirs] if _CODE_PARENT_RE.search(text) else []   # `Path.cwd().parent`
         home = _expand_user("~") if _CODE_HOME_RE.search(text) else "~"
         if home != "~":
@@ -1919,6 +1939,7 @@ class _Command:
         here = [d for d in self.dirs if d in into or {".", "./"}.intersection(strings)]
         named = {d: [d, *(p for p in within if d in p.parents)] for d in [*starts, *here] if d != d.parent}
         known = known and len(within) < 2 * _MAX_DIRS
+        moves, landed = _CODE_COPY_RE.search(text), set()   # folders where we know what it writes
         names = dict.fromkeys((m.group(1) or m.group(2)).translate(_QUOTED) for m in _CODE_NAME_RE.finditer(text))
         for name in names:
             if name[:1] == "/" and any(self.stat(d / name.lstrip("/")) for d in within):
@@ -1930,14 +1951,42 @@ class _Command:
                 self.new_file(paths)
             known = known and sure and bool(there)
             if known:
-                self.in_each(name, named, found)
-        for word in dict.fromkeys(m.group().rstrip(":.!?") for m in _CODE_WORD_RE.finditer(text)):
+                hits = self.in_each(name, named, found)
+                # `copy("/x/new.tex", "tables")` writes that file into tables. But
+                # `open("main.tex")` does not explain what happens to ./tables.
+                trees = [d for d in [*self.dirs, *starts] if any(d in p.parents for p in there)]
+                landed.update(p.parent for p in hits if moves and not any(d in p.parent.parents for d in trees))
+        words = [m.group().rstrip(":.!?") for m in _CODE_WORD_RE.finditer(text)]
+        for word in dict.fromkeys([*words, *(args if asks else ())]):
             if _is_latex_path(word) and word not in names:
                 there = [p for p in self.locate(word.translate(_QUOTED), dirs)[0] if self.stat(p)]
                 found.update(dict.fromkeys(there))
                 if known and there:
                     self.in_each(word, named, found)
+        if known:
+            within = [d for d in within if d not in given]
+            known = self.in_folders([*into, *within, *here], copies, landed, found)
         return list(found), known
+
+    def in_folders(self, folders, copies, landed, found):
+        """Add to `found` the files that code may write in the folders it names
+        without naming the files: `copytree("new", "tables")`, `open("tables/" +
+        name, "w")`. False when a folder is too big to say."""
+        folders = list(dict.fromkeys(map(self.plain_path, folders)))
+        named = landed | {parent for p in found if self.stat(p) for parent in p.parents}
+        for folder in folders:
+            if folder not in named and folder not in self.dirs:
+                inside = self.latex_in(folder)
+                if inside is None and any(folder in (d, *d.parents) or d in folder.parents for d in self.dirs):
+                    return False
+                found.update(dict.fromkeys(inside or ()))
+        for source in folders if copies else ():
+            names = [p.relative_to(source) for p in self.latex_in(source) or ()]
+            for folder in folders:
+                if folder != source:
+                    both = [folder / part / n for n in names for part in ("", source.name)]
+                    found.update(dict.fromkeys(p for p in both if self.stat(p) or self.is_dir(p.parent)))
+        return True
 
     def joined(self, folders, names):
         """`folders`, and those below them that code can put together from `names`."""
@@ -1958,11 +2007,12 @@ class _Command:
         return found
 
     def in_each(self, name, named, found):
-        """Add to `found` the files that code may mean by `name` in the folders
-        that it names, {folder: the places in it that it puts together}."""
+        """Add to `found`, and return, the files that code may mean by `name` in the
+        folders that it names, {folder: the places in it that it puts together}."""
         text = _expand_user(_plain(name))
         path = self.plain_path(text)
         rest = text[len(os.path.splitdrive(text)[0]):].lstrip("/\\")
+        added = []
         for folder, places in named.items():
             choice = [d / n for n in dict.fromkeys((rest, path.name)) for d in places]
             hits = [p for p in choice if self.stat(p)]
@@ -1973,6 +2023,8 @@ class _Command:
                 hits = [p for p in below if p.name.lower() == path.name.lower()]
                 hits += [p for p in choice if self.is_dir(p.parent)]
             found.update(dict.fromkeys(hits))
+            added += hits
+        return added
 
     # programs that need a closer look: (self, program, args, texts, piped)
 

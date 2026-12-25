@@ -12,6 +12,7 @@ import base64
 import os
 import pathlib
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -869,9 +870,60 @@ class CommandTableTests(PlanCase):
                                 ("@O", relative, None), ("~", relative, None), ("/", relative, None)):
             with self.subTest(data=data, code=code, cwd=cwd):
                 plan = self.plan(f"python3 - <<'E'\nD = '{data}'\nx = read(join(D, 'x.csv'))\n{code}\nE", cwd)
-                self.assertEqual([p for p in plan.written if p.exists()], [self.paper / "sections/intro.tex"])
+                self.assertEqual([p for p in plan.written if p.exists() and self.paper in p.parents],
+                                 [self.paper / "sections/intro.tex"])
                 places = [cwd or self.paper] * plan.here + [p for p, may_write in plan.folders if may_write]
                 self.assertFalse(plan.whole and any(self.paper in (p, *p.parents) for p in places))
+
+    def test_code_that_writes_into_a_folder_without_naming_the_file(self):
+        # It also names main.tex, which says nothing about the other files.
+        edit = "\ns = open('main.tex').read()\nopen('main.tex', 'w').write(s + 'x')"
+        new = self.out / "new"
+        new.mkdir()
+        self.addCleanup(shutil.rmtree, new)
+        for name in ("intro.tex", "added.tex"):
+            (new / name).write_text("x")
+        copies = ("shutil.copytree('@O/new', 'sections', dirs_exist_ok=True)",
+                  "shutil.copytree('@O/new', join('@P', 'sections'), dirs_exist_ok=True)",
+                  "subprocess.run(['cp', '-R', '@O/new/', 'sections/'])",
+                  "os.system('cp -R @O/new/. sections/')",
+                  "os.system('rm -r sections; mv @O/new sections')",
+                  "shutil.rmtree('sections'); shutil.move('@O/new', 'sections')")
+        names = ("for n in json.load(f): open('sections/' + n, 'w').write('x')",
+                 "for n in names: (Path('sections') / n).write_text('x')",
+                 "for n in f.read().split(): shutil.copy('@O/new/' + n, 'sections')")
+        for code in copies + names:
+            with self.subTest(code=code):
+                plan = self.plan(f"python3 - <<'E'\n{code}{edit}\nE")
+                self.assertIn(self.paper / "sections/intro.tex", plan.written)
+                self.assertIn(self.paper / "main.tex", plan.written)
+                self.assertFalse(plan.whole)
+                self.assertNotIn(self.paper / "refs.bib", plan.written)
+        # A file that the copy adds may be on Overleaf already.
+        self.assertIn(self.paper / "sections/added.tex", self.plan(f"python3 -c \"{copies[0]}{edit}\"").written)
+        # The names in main.tex can be any file of the project.
+        plan = self.plan("python3 - <<'E'\nfor n in re.findall(r'\\\\input\\{(.*?)\\}', s):\n"
+                         f"    open(n + '.tex', 'w').write('x'){edit}\nE")
+        self.assertTrue(plan.whole)
+
+    def test_code_that_copies_no_latex_file_or_inserts_an_input_line(self):
+        for name in ("figures", "plots"):
+            (self.paper / name).mkdir()
+            self.addCleanup(shutil.rmtree, self.paper / name)
+            (self.paper / name / "a.pdf").write_text("x")
+        for code in ("shutil.copytree('plots', 'figures', dirs_exist_ok=True)", "shutil.copy('@O/a.pdf', 'figures')",
+                     "s = s.replace('A', r'\\input{sections/intro}')", "os.makedirs('figures', exist_ok=True)",
+                     "s = re.sub(r'\\\\input\\{sections/old\\}', '', s)"):
+            with self.subTest(code=code):
+                plan = self.plan(f"python3 - <<'E'\n{code}\nopen('main.tex', 'w').write(s)\nE")
+                self.assertEqual([p for p in plan.written if p.exists()], [self.paper / "main.tex"])
+                self.assertFalse(plan.whole)
+
+    def test_a_script_that_puts_its_argument_into_a_folder(self):
+        for code in ("t = join('@P', sys.argv[1])", "os.chdir('@P'); t = sys.argv[1]"):
+            with self.subTest(code=code):
+                plan = self.plan(f"python3 - main.tex <<'E'\n{code}\nopen(t, 'w').write('x')\nE", self.draft)
+                self.assertIn(self.paper / "main.tex", plan.written)
 
     def test_code_that_copies_into_a_folder_of_the_project_it_runs_in(self):
         for source, folder, name in (("@O/draft.tex", ".", "draft.tex"), ("@O/draft.tex", "@P", "draft.tex"),

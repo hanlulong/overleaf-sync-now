@@ -1659,6 +1659,20 @@ def _put_here_just_now(path):
     return st.st_ctime - st.st_mtime > 2 and -60 < time.time() - st.st_ctime < PUT_HERE_SECONDS
 
 
+def _older_here(path, when):
+    """Was the file already here at `when`? Then a save that Overleaf got at that
+    time is hardly the one that was undone here."""
+    try:
+        return os.stat(str(path)).st_ctime < when
+    except OSError:
+        return False
+
+
+def _put_here_text(paths):
+    return (f"{_names(paths)} was put here a moment ago, and Overleaf has another save of it; "
+            f"the next sync after two minutes pulls that one if it is still there")
+
+
 # -------- web edits that a later Dropbox save replaced --------
 #
 # Overleaf does not merge a file that arrives through Dropbox; it replaces its
@@ -2403,7 +2417,8 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
                   Set before the download, so it survives an exception.
       "answered"  True once Overleaf has sent the history
       "left"      files left for later that the caller should know about
-      "put_here"  a text about files that wait, see _put_here_just_now
+      "put_here"  [paths] that wait, see _put_here_just_now
+      "saved_since" [those of them that Overleaf got after they were put here]
       "warnings"  texts for the user and the agent
       "overwritten"  see _find_overwritten
       "untold"    for _told, to be called once the report has been printed
@@ -2509,8 +2524,9 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
                 if all_covered and _put_here_just_now(pathlib.Path(folder) / p)}
     if put_here:
         elsewhere -= put_here
-        report["put_here"] = (f"{_names(put_here)} was put here a moment ago, and Overleaf has another save of it; "
-                              f"the next sync after two minutes pulls that one if it is still there")
+        report["put_here"] = sorted(put_here)
+        saved = (_overleaf_change_times(new) or {}).get("paths", {})
+        report["saved_since"] = [p for p in report["put_here"] if _older_here(pathlib.Path(folder) / p, saved.get(p, 0))]
     # None = compare every file: on a first sync, with --force, or when the
     # last synced version is older than this page of the history.
     need_paths = known | elsewhere if (not force and all_covered) else None
@@ -2530,7 +2546,7 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
         if not need_paths and not _maybe_overwritten(key, updates, own_ids, cached_toV, since, savers):
             _save_left(key, left)
             if put_here:
-                return f"waiting ({report['put_here']})"
+                return f"waiting ({_put_here_text(put_here)})"
             _record_version(key, latest_toV, probed)
             if left:
                 return f"left alone ({_names(left)}; being edited on Overleaf)"
@@ -2640,7 +2656,7 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
         if pending:
             parts.append(f"not landed: {_names(pending)} (version held at {at}; the next sync tries again)")
     if put_here:
-        parts.append(report["put_here"])
+        parts.append(_put_here_text(put_here))
     if report.get("conflicts"):
         parts.append(
             f"kept {len(report['conflicts'])} newer local file(s); Overleaf's copies saved under "
@@ -5755,6 +5771,11 @@ def _hook_refresh(key, entry, tool, is_write):
     if not is_write:  # a write is blocked for them, see _pending_block
         # No names: a search or a build of the whole project.
         notes += _outdated_notes(folder, report, wanted or None)
+    since = [p for p in report.get("saved_since") or () if is_write and (not wanted or p in wanted)]
+    if since:
+        notes.append(f"[overleaf-sync-now] Overleaf has a newer save of {_names(since)}, which seems to come from "
+                     f"your other computer and is not here yet. If the local copy was not just restored here, wait "
+                     f"two minutes and read it again before you go on editing it.")
     notes += _refresh_notes(folder, report)
     return report, blocks, notes
 
