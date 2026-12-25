@@ -4685,7 +4685,7 @@ def cmd_sync(args):
     folder = _path_argument(args)
     linked, project_id = _resolve_or_exit(folder)
     rel = _file_argument(folder, linked)
-    if force and args and rel is None and _rel_posix(folder, linked) != ".":
+    if force and rel is None and _rel_posix(folder, linked) != ".":
         print(f"ERROR: {folder} is a folder inside the project, so nothing was changed. `--force` takes "
               f"one file, or the project folder \"{linked}\" to replace every file that differs.",
               file=sys.stderr)

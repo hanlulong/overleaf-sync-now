@@ -6,8 +6,8 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
 
 ### Fixed: text could be lost
 
-- **A script that copies a folder into the project was not recognised** when it
-  also named a `.tex` file, for example `shutil.copytree(new, "tables")` followed
+- **A script that copies a folder into the project was not recognised** when its
+  code is in the command itself (`python3 -c`, a heredoc) and also named a `.tex` file, for example `shutil.copytree(new, "tables")` followed
   by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
   edit in `tables/` could be overwritten without a warning. The LaTeX files in a
   folder that a script names are guarded now, unless the script shows which file
@@ -31,6 +31,17 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   after a co-author's edit in that folder, until the agent has read the files. If a
   file in it was deleted or renamed on Overleaf, it is blocked until the old local
   copy is gone.
+- `sync --force` started in a subfolder of a project changes nothing and says so. It
+  replaced the files of the whole project. Naming the subfolder was refused already.
+
+### Docs
+
+- The README said to restore a backup by copying the file back. That also undoes
+  the web edits that the pull had brought, on Overleaf too. It now says to copy the
+  passages that are missing.
+- Named as a limitation: the hook does not open script files, and what a command
+  that it cannot see overwrites right after a `sync` is not reported.
+- The README is easier to read: the login, the limitations, removing the tool.
 
 ## 0.6.0 — 2026-12-25
 

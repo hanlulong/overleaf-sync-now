@@ -4102,6 +4102,23 @@ class CommandTests(SimTest):
         self.assertEqual(self.run_cmd(cli.cmd_sync, "--force", str(self.folder))[0], 0)
         self.assertNotIn("LOCAL", self.read("main.tex"))
 
+    def test_force_in_a_subfolder_does_not_mean_the_whole_project(self):
+        self.ol.web("fig/plot.pdf", "PDF")
+        self.sync()
+        self.later(600)
+        self.append("main.tex", "LOCAL")
+        self.later(60)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.folder / "fig")
+        code, _, err = self.run_cmd(cli.cmd_sync, "--force")
+        self.assertEqual(code, 2)
+        self.assertIn("is a folder inside the project, so nothing was changed", err)
+        self.assertIn("LOCAL", self.read("main.tex"))
+        self.assertEqual(self.run_cmd(cli.cmd_sync)[0], 0)
+        os.chdir(self.folder)
+        self.assertEqual(self.run_cmd(cli.cmd_sync, "--force")[0], 0)
+        self.assertNotIn("LOCAL", self.read("main.tex"))
+
     def test_the_hook_does_not_stop_our_own_commands(self):
         self.ol.web_remove("refs.bib")
         self.ol.web_append("main.tex", "WEB")

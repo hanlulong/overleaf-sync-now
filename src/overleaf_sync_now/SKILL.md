@@ -13,7 +13,7 @@ Edits made on overleaf.com reach the user's Dropbox folder only after minutes, s
 
 - **Claude Code**: a PreToolUse hook runs before every `Read` / `Edit` / `Write` / `Grep` / `Bash` / `PowerShell` call that touches a `.tex` / `.bib` / `.cls` / `.sty` / `.bst` file under an Overleaf folder. You rarely need to invoke anything.
 - **Codex CLI**: the hook covers `apply_patch` and `Bash` once `overleaf-sync-now install` has run and the user has trusted the hook with `/hooks`. If you are not sure that happened (or on Windows, where the Codex hook is untested), run `overleaf-sync-now sync "<folder>"` before editing. It takes about a second when nothing changed.
-- **Not covered**: commands that name no LaTeX file but change some (a script or `make` that opens files itself, `git pull`, `cp -r`, `sed -i … *`), files the user mentions with `@`, and file tools of MCP servers. Run `sync` first in those cases.
+- **Not covered**: commands that name no LaTeX file but change some (`make`, `git pull`, `cp -r`, `sed -i … *`), what a script file does (the hook does not open it: of `python3 fix.py main.tex` it knows only `main.tex`), files the user mentions with `@`, and file tools of MCP servers. Run `sync` first in those cases and read the files that it says it pulled: if the command then replaces one with its own text, the web edit is lost and no later check reports it.
 - **Overleaf's own MCP server**: if you also have its tools, use one route per file. Don't edit a file through MCP and locally in the same task.
 
 `Read`, searches and commands that the hook knows as read-only are never blocked. A script or a program it does not know counts as a write, even if it only reads. When a refresh writes, keeps or skips files, or Overleaf can't be reached, the hook adds a note to your context and shows it to the user. Before a local file is replaced, it is copied to `<DATA_DIR>/backups/<project id>/<timestamp>/` (`overleaf-sync-now status --quick "<folder>"` prints the data dir and the id).
@@ -49,8 +49,8 @@ Network failures, sandboxes without network, and HTTP 429 don't block by themsel
 
 - See what differs, without changing anything: `overleaf-sync-now diff "<file or folder>"`.
 - The user wants Overleaf's version: `overleaf-sync-now sync --force "<file>"`. The local version goes to `backups/` first. Always name the file: `--force` with a folder replaces **every** file that differs.
-- The user wants the local version: if the message says that the local file was kept, leave it; Dropbox uploads it. If the message says that the local text is saved under `backups/`, the folder holds Overleaf's version: copy that saved file back over it.
-- They want both: merge the texts in the local file.
+- The user wants the local version: if the message says that the local file was kept, leave it; Dropbox uploads it. If the message says that the local text is saved under `backups/`, the folder holds Overleaf's version: copy that saved file back over it. That takes the web edits out on Overleaf, too.
+- They want both, or miss a passage: put it into the local file. Don't copy a whole backup back for that.
 
 ## Auth: never route the cookie through the chat
 
