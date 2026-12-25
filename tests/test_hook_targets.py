@@ -1228,6 +1228,208 @@ class NoNameTests(unittest.TestCase):
                 self.assertTrue(names == self.ALL or "main.tex" in names)
 
 
+class ScriptShapeTests(unittest.TestCase):
+    """More ways to write the scripts and commands of NoNameTests. The paper is in P, the code in C.
+    `=` before a command: it runs in the paper. A file without a folder is one in C."""
+    ALL = "all of the project"
+    T1 = "tables/t1.tex"
+    BASE = {"P/main.tex": "m", "P/sections/intro.tex": "i", "P/tables/t1.tex": "1", "P/tables/t2.tex": "2", "P/figures/a.pdf": "x",
+            "P/notes.md": "n", "C/out/tables/t1.tex": "n", "C/out/tables/t2.tex": "n", "C/a.csv": "1", "C/figs/f.pdf": "x"}
+    EXPORT = {"export.py": "open('@P/tables/t1.tex', 'w').write('x')\n"}
+    TABLES = {"tables.do": 'esttab using "@P/tables/t1.tex", replace\n'}
+    NOTEBOOK = '{"cells": [{"cell_type": "code", "source": ["%s"]}]}'
+
+    # where a script says it is
+    PLACES = (
+        ("bash run.sh", {"run.sh": 'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\npython3 "$DIR/export.py"\n', **EXPORT}, T1),
+        ("bash s/run.sh", {"s/run.sh": 'cd "$(dirname "$0")"\npython3 ../export.py\n', **EXPORT}, T1),
+        ("./run.sh", {"run.sh": 'DIR=$(cd "$(dirname "$0")" && pwd)\ncp $DIR/out/tables/t1.tex $DIR/../P/tables/\n'}, T1),
+        ("bash run.sh", {"run.sh": 'cp out/tables/t1.tex "$(git rev-parse --show-toplevel)/../P/tables/"\n', ".git/HEAD": ""}, T1),
+        ("PY=$(which python3); $PY export.py", EXPORT, T1), ("./run", {"run": "python3 export.py\n", **EXPORT}, T1),
+        ("python3 s/up.py", {"s/up.py": "from pathlib import Path\nHERE = Path(__file__).parent\n"
+                                        "(HERE / '..' / '..' / 'P' / 'main.tex').write_text('x')\n"}, "main.tex"),
+        ("cd / && python3 @C/up.py", {"up.py": "import os\nHERE = os.path.dirname(os.path.abspath(__file__))\n"
+                                               "open(os.path.join(HERE, '../P/main.tex'), 'w')\n"}, "main.tex"),
+        ("papermill s/nb.ipynb o.ipynb", {"s/nb.ipynb": NOTEBOOK % "open('../../P/main.tex', 'w')"}, "main.tex"))
+    # what else a script takes from its folder
+    SOURCES = (
+        ("python3 rel.py", {"rel.py": "from pk.tables import run\nrun()\n", "pk/tables.py": "from .config import PAPER\nto_latex(PAPER / 'tables' / 't1.tex')\n",
+                            "pk/config.py": "PAPER = Path('@P')\n"}, T1),
+        ("python3 -m pk.tables", {"pk/tables.py": "from . import config\nto_latex(config.PAPER / 'tables' / 't1.tex')\n", "pk/config.py": "PAPER = Path('@P')\n"}, T1),
+        ("PYTHONPATH=src python3 -m pk.export", {"src/pk/export.py": EXPORT["export.py"]}, T1),
+        ("python3 a.py", {"a.py": "from lib import (\n    export)\nexport()\n", "lib.py": EXPORT["export.py"]}, T1),
+        ("python3 s/a.py", {"s/a.py": "import sys\nsys.path.append('.')\nimport config\nto_latex(f'{config.PAPER}/tables/t1.tex')\n",
+                            "config.py": "PAPER = '@P'\n"}, T1),
+        ("python3 a.py", {"a.py": "import os\nos.system('python3 export.py --fast')\n", **EXPORT}, T1),
+        ("python3 a.py", {"a.py": "for s in ['clean', 'export']:\n    subprocess.run(['python3', f'{s}.py'])\n", **EXPORT}, T1),
+        ("python3 a.py", {"a.py": "cfg = yaml.safe_load(open('config.yaml'))\nto_latex(cfg['paper'] + '/tables/t1.tex')\n",
+                          "config.yaml": "paper: @P   # the paper\n"}, T1),
+        ("python3 a.py", {"a.py": "cfg = yaml.safe_load(open('config.yaml'))\nto_latex(cfg['paper'] + '/tables/t1.tex')\n",
+                          "config.yaml": "paper: ../P\n"}, T1),
+        ("python3 a.py", {"a.py": "load_dotenv()\nto_latex(os.environ['PAPER'] + '/tables/t1.tex')\n", ".env": "PAPER=@P\n"}, T1),
+        ("source .env && cp out/tables/t1.tex $PAPER/tables/", {".env": "PAPER=@P\n"}, T1),
+        ("stata -b do master.do", {"master.do": 'global code "@C"\nquietly do "$code/tables.do"\n', **TABLES}, T1),
+        ("stata -b do master.do", {"master.do": "do code/tables\n", "code/tables.do": TABLES["tables.do"]}, T1),
+        ("stata-mp -q < tables.do", TABLES, T1),
+        ("stata -b do x.do", {"x.do": 'global paper @P\nesttab using "$paper/tables/t1.tex", replace\n'}, ALL),
+        ("Rscript a.R", {"a.R": 'source(here::here("code", "paths.R"))\nprint(xtable(m), file = file.path(paper, "tables", "t1.tex"))\n',
+                         "code/paths.R": 'paper <- "@P"\n'}, T1),
+        ("node a.js", {"a.js": "const c = require('./c')\nfs.writeFileSync(c.paper + '/tables/t1.tex', 'x')\n", "c.js": "exports.paper = '@P'\n"}, T1),
+        ("jupyter execute nb.ipynb", {"nb.ipynb": NOTEBOOK % "%run export.py", **EXPORT}, T1),
+        ("bash run.sh", {"run.sh": "".join(f"python3 s{i}.py\n" for i in range(20)) + "python3 export.py\n",
+                         **{f"s{i}.py": "x = 1\n" for i in range(20)}, **EXPORT}, T1))
+    # programs that run a script
+    RUNNERS = (
+        ('matlab -batch "make_tables"', {"make_tables.m": "writetable(t, '@P/tables/t1.tex')\n"}, T1),
+        ("octave --eval make_tables", {"make_tables.m": "fopen('@P/tables/t1.tex', 'w')\n"}, T1),
+        ("snakemake --cores 1", {"Snakefile": "rule a:\n    output: '@P/tables/t1.tex'\n    script: 'x.py'\n"}, T1),
+        ("uv run --with black export.py", EXPORT, T1), ("uv run --env-file .env python export.py", {".env": "A=1\n", **EXPORT}, T1),
+        ("jupyter nbconvert --execute a.ipynb b.ipynb", {"a.ipynb": NOTEBOOK % "1", "b.ipynb": NOTEBOOK % "open('@P/main.tex', 'w')"}, "main.tex"),
+        ("make", {"Makefile": "include config.mk\nall: $(PAPER)/tables/t1.tex\n$(PAPER)/tables/t1.tex: export.py\n\tpython3 export.py\n",
+                  "config.mk": "PAPER = @P\n", **EXPORT}, T1),
+        ("make", {"Makefile": "SRC = t1.py\nall: $(SRC:%.py=../P/tables/%.tex)\n../P/tables/%.tex: %.py\n\tpython3 $< > $@\n"}, T1),
+        ("make", {"Makefile": "N = t1\nall: $(patsubst %,../P/tables/%.tex,$(N))\n../P/tables/%.tex:\n\tcp out/tables/$*.tex $@\n"}, T1),
+        ("make", {"Makefile": "all: $(foreach n,t1,$(n).x)\n%.x:\n\techo\nput:\n\tcp out/tables/t1.tex ../P/tables/\n"}, None),
+        ("make", {"Makefile": "all: $(foreach n,t1,put-$(n))\nput-t1:\n\tcp out/tables/t1.tex ../P/tables/\n"}, T1),
+        ("make", {"Makefile": ".ONESHELL:\nall:\n\tcd ../P\n\tcp ../C/out/tables/t1.tex tables/\n"}, T1))
+    # copies
+    COPIES = (
+        ("cat > out/tables/t3.tex <<'E'\nx\nE\ncp -r out/tables/ @P/tables/", {}, ALL),
+        ("python3 gen.py; cp out/tables/*.tex @P/tables/", {"gen.py": "x = 1\n"}, ALL),
+        ("cp a.csv out/tables/t3.tex && for f in out/tables/*; do cp $f @P/tables/; done", {}, ALL),
+        ("mkdir -p x && cp out/tables/*.tex @P/tables/", {}, "tables/t1.tex|tables/t2.tex"),
+        ("python3 -c 'print(1)' > log.txt; cp out/tables/*.tex @P/tables/", {}, "tables/t1.tex|tables/t2.tex"),
+        ("source env.sh; cp out/tables/* $TAB/", {"env.sh": "TAB=@P/tables\n"}, "tables/t1.tex|tables/t2.tex"),
+        ("cp -r --parents out/tables @P/", {}, ALL), ("rsync -aR out/tables @P", {}, ALL),
+        ("bash pub.sh @P", {"pub.sh": 'rsync -a out/tables/ "$1/tables/"\n'}, T1),
+        ("put() { cp \"$1\" \"@P/tables/$2\"; }; put out/tables/t1.tex t1.tex", {}, ALL),
+        ("find out/tables -type f | while read -r f; do cp \"$f\" \"@P/tables/$(basename \"$f\")\"; done", {}, ALL),
+        ("=for f in $(git ls-files); do sed -i s/a/b/ $f; done", {}, ALL), ("=git ls-files | while read f; do sed -i s/a/b/ $f; done", {}, ALL),
+        ("=grep -rl foo . | xargs sed -i s/foo/bar/", {}, ALL), ("=git ls-files | xargs sed -i s/a/b/", {}, ALL))
+    # what Python scripts do to the files that they name
+    WRITES = ("open('main.tex', 'w').close()", "open('main.tex', mode='a')", "open('main.tex', encoding='utf-8', mode=how)", "open('main.tex', how)",
+              "open(*args)  # main.tex", "Path('main.tex').open('w')", "Path('main.tex').open(how)", "import os\nos.replace('a', 'main.tex')",
+              "from pathlib import Path\nPath('a').replace('main.tex')", "f = open\nf('main.tex', 'w')", "print('x', file=out)  # main.tex",
+              "import importlib\nimportlib.import_module('x').go('main.tex')", "import os\nos.symlink('a', 'main.tex')",
+              "import os\nf = os.fdopen(3, 'w')  # main.tex", "open(os.path.join('.', 'main.tex'), 'w')")
+    LOOKS = ("t = open('main.tex').read()", "t = open('main.tex', encoding='utf-8').read()", "open('main.tex', 'r', errors='ignore')", "open('main.tex', mode='rb')",
+             "import re\nprint(re.findall('a', open('main.tex').read()))", "t = open('main.tex').read().replace('a', 'b')",
+             "import sys\nprint('x', file=sys.stderr)  # main.tex", "# open the file main.tex\nprint(len(open('main.tex').read()))",
+             "from pathlib import Path\nprint(Path('main.tex').read_text(encoding='utf-8'))", "import os\nopen(os.path.join('.', 'main.tex'), 'r')")
+    NOTHING = (
+        ("=python3 tab.py --help; jupyter nbconvert --to script nb.ipynb", {"P/nb.ipynb": NOTEBOOK % "open('main.tex', 'w')"}),
+        ("jupyter lab nb.ipynb", {"nb.ipynb": NOTEBOOK % "open('@P/main.tex', 'w')"}), ("uvx ty check export.py", EXPORT),
+        ("pytest --collect-only export.py", EXPORT), ("uv run pre-commit run --files export.py", EXPORT), ("snakemake -n", {"Snakefile": "open('@P/main.tex', 'w')\n"}),
+        ("=python3 detect.py", {"P/detect.py": "for box in boxes:\n    out.write(box.cls)\n    print(box.cls, self.cls[0])\n"}),
+        ("=git gc", {}), ("=git stash drop", {}), ("=git clean -n", {}), ("=git apply --check x.patch", {}), ("=git submodule status", {}),
+        ("=git checkout -- code/", {"P/code/a.py": ""}), ("=git restore code", {"P/code/a.py": ""}), ("=git lfs ls-files", {}),
+        ("=git ls-files '*.py' | xargs sed -i s/a/b/", {}), ("=grep -rl --include='*.py' foo . | xargs sed -i s/foo/bar/", {}),
+        ("=grep -rl foo code | xargs sed -i s/foo/bar/", {"P/code/a.py": ""}), ("=rg -l foo -t py | xargs sed -i s/foo/bar/", {}),
+        ("=git ls-files '*.py' | grep -v test | xargs sed -i s/a/b/", {}), ("=fd -e py | xargs sed -i s/a/b/", {}),
+        ("=sed -i s/a/b/ $(git ls-files '*.md')", {}), ("=for f in $(git ls-files '*.py'); do sed -i s/a/b/ \"$f\"; done", {}),
+        ("=git ls-files '*.py' | while read f; do sed -i s/a/b/ \"$f\"; done", {}), ("=find . -type d -empty -delete", {}),
+        ("bash figs.sh", {"figs.sh": "for f in figs/*; do cp \"$f\" @P/figures/; done\n"}), ("cp -r . ../bak/", {}))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = pathlib.Path(os.path.realpath(tmp.name))
+        self.count = 0
+
+    def fill(self, text):
+        return text.replace("@P", (self.base / "P").as_posix()).replace("@C", (self.base / "C").as_posix())
+
+    def look(self, command, files, tool="Bash"):
+        """(kind, what the command may write in the paper)"""
+        self.count += 1
+        self.base = self.top / str(self.count)
+        for name, text in {**self.BASE, **{n if n[:2] in ("P/", "C/") else "C/" + n: t for n, t in files.items()}}.items():
+            path = self.base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.fill(text), encoding="utf-8")
+            path.chmod(0o755)
+        paper = self.base / "P"
+        plan = cli._hook_plan({"tool_name": tool, "cwd": str(self.base / ("P" if command[0] == "=" else "C")),
+                               "tool_input": {"command": self.fill(command.lstrip("="))}})
+        inside = lambda p: paper in (p, *p.parents)  # noqa: E731
+        if plan.kind == "write" and plan.whole and (plan.here and inside(plan.cwd) or any(w and inside(cli._real_path(p)) for p, w in plan.folders)):
+            return "write", self.ALL
+        names = {cli._real_path(p) for p in (plan.paths if plan.whole and plan.anywhere else plan.written)}
+        names = {p.relative_to(paper).as_posix() for p in names if inside(p)}
+        return ("write", names) if plan.kind == "write" and names else (plan.kind if plan.kind == "read" else None, None)
+
+    def test_what_they_change_is_guarded(self):
+        for group in ("PLACES", "SOURCES", "RUNNERS", "COPIES"):
+            for command, files, names in getattr(self, group):
+                with self.subTest(group=group, command=command, first=next(iter(files.values()), "")[:60]):
+                    kind, got = self.look(command, files)
+                    if names is None:   # the text does not say; it must not crash
+                        continue
+                    self.assertEqual(kind, "write")
+                    if got != self.ALL:
+                        self.assertNotEqual(names, self.ALL, got)
+                        self.assertLessEqual(set(names.split("|")), got)
+
+    def test_copies_of_known_files_stay_exact(self):
+        for command, files, names in self.COPIES:
+            if "|" in names:
+                with self.subTest(command=command):
+                    self.assertEqual(self.look(command, files), ("write", set(names.split("|"))))
+
+    def test_what_changes_nothing_is_left_alone(self):
+        for command, files in self.NOTHING:
+            with self.subTest(command=command):
+                self.assertNotEqual(self.look(command, files)[0], "write")
+
+    def test_python_that_writes_and_python_that_looks(self):
+        for texts, kind in ((self.WRITES, "write"), (self.LOOKS, "read")):
+            for text in texts:
+                with self.subTest(text=text):
+                    self.assertEqual(self.look("=python3 x.py", {"P/x.py": text + "\n"})[0], kind)
+        long = "import json\n" + "t = open('main.tex').read()\n" * 300
+        self.assertEqual(self.look("=python3 x.py", {"P/x.py": long})[0], "write")   # too many to look at
+
+    def test_a_broken_notebook_does_not_stop_the_rest(self):
+        for text in ("", "[]", "{}", '{"cells": [1]}', '{"cells": [{"cell_type": "code"}]}', '{"cells": [{"cell_type": "code", "source": null}]}',
+                     '{"cells": 5}', "[" * 5000):
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.look("jupyter execute nb.ipynb; python3 export.py", {"nb.ipynb": text, **self.EXPORT}), ("write", {self.T1}))
+
+    def test_many_and_long_scripts_are_quick(self):
+        body = "".join(f"def f{i}(x):\n    return dict(a=x, b='text {i}')\n" for i in range(700))
+        scripts = {"s.py": "from u import f1\n" + body + "open('@P/main.tex', 'w')\n", "u.py": body, "run.sh": "".join(f"python3 s.py {i}\n" for i in range(200))}
+        blanks = {"Makefile": "all:\n\techo x\nabc" + " " * 40_000 + "x\n", "x.py": "from " + "." * 8000 + "\nopen('@P/main.tex')\n"}
+        for command, files in (("bash run.sh", scripts), ("make; python3 x.py", blanks)):
+            with self.subTest(command=command):
+                start = time.perf_counter()
+                self.look(command, files)
+                self.assertLess(time.perf_counter() - start, 5)
+
+    def test_windows_scripts(self):
+        """Backslashes, .ps1 and .bat files, as the hook reads them on Windows."""
+        if os.name != "nt":   # there, pathlib knows the backslash
+            places = hook_targets._Command.places
+            patch = mock.patch.object(hook_targets._Command, "places", lambda self, value, dirs=None: places(self, value.replace("\\", "/"), dirs))
+            patch.start()
+            self.addCleanup(patch.stop)
+        for command, files in (
+                (".\\build.ps1", {"build.ps1": "python export.py\n", **self.EXPORT}),
+                ("pwsh ./build.ps1", {"build.ps1": "$paper = '../P'\nCopy-Item -Recurse -Force out\\tables\\* \"$paper\\tables\"\n"}),
+                ("powershell -ExecutionPolicy Bypass -File .\\build.ps1", {"build.ps1": "python \"$PSScriptRoot\\export.py\"\n", **self.EXPORT}),
+                (".\\build.bat", {"build.bat": "@echo off\nset PAPER=..\\P\ncopy out\\tables\\t1.tex \"%PAPER%\\tables\\\"\n"}),
+                (".\\build.bat", {"build.bat": "@echo off\ncall python %~dp0export.py\n", **self.EXPORT}),
+                ('cmd /c "python export.py"', self.EXPORT), ("robocopy out\\tables ..\\P\\tables", {}),
+                ("xcopy out\\tables ..\\P\\tables /E /Y", {}), ("Expand-Archive new.zip -DestinationPath ..\\P -Force", {})):
+            with self.subTest(command=command):
+                self.look(command, files)
+                found = hook_targets._parse("PowerShell", command, self.base / "C", windows=True, named=False)
+                self.assertTrue(found.writes)
+                self.assertTrue({cli._real_path(p) for p in found.paths} & {self.base / "P" / self.T1} or found.whole and any(
+                    w and self.base / "P" == cli._real_path(p) for p, w in found.folders.items()), found.paths)
+        self.look("ls", {"show.ps1": "Get-ChildItem out\nWrite-Host done\n"})
+        self.assertFalse(hook_targets._parse("PowerShell", ".\\show.ps1", self.base / "C", windows=True, named=False).writes)
+
+
 class DeleteExemptionTests(PlanCase):
     def deletes(self, command, tool="Bash"):
         return cli._pure_delete_targets(self.payload(command, tool=tool))

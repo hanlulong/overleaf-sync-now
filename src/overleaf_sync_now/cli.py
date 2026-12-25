@@ -5578,8 +5578,13 @@ def _project_folders(root):
                       ((d / PROJECT_MARKER).exists() or not d.name.startswith(".") and has_latex(d))]
         except OSError:
             continue
+    return found + _linked_below(root)
+
+
+def _linked_below(root):
+    """The folders below `root` that somebody linked by hand."""
     linked = [pathlib.Path(d) for d in _load_json_map(_folders_file()).values() if isinstance(d, str)]
-    return found + [d for d in linked if d != root and d.is_relative_to(root) and d.is_dir()]
+    return [d for d in linked if d != root and d.is_relative_to(root) and d.is_dir()]
 
 
 def _unclear_folders(unclear, detail, tool):
@@ -5606,8 +5611,8 @@ def _unclear_folders(unclear, detail, tool):
 def _hook_resolve(plan, tool):
     """Group what the call touches by project. Returns (projects, blocks,
     notes); projects is {sync key: {"pid", "folder", "targets": [files],
-    "written": [those of them it may write], "all": the guards must look at
-    every LaTeX file}}."""
+    "written": [those of them it may write], "named": whether the call itself
+    names one of them, "all": the guards must look at every LaTeX file}}."""
     is_write = plan.kind == "write"
     projects, blocks, notes = {}, [], []
     results, reported = {}, set()
@@ -5618,6 +5623,7 @@ def _hook_resolve(plan, tool):
     points = [(_real_path(p), "file", unknown or p in written) for p in plan.paths]
     points += [(_real_path(p), "folder", plan.whole and may_write) for p, may_write in plan.folders]
     written = {_real_path(p) for p in written}
+    named = {_real_path(p) for p in set(plan.paths) - set(plan.derived)}
     if plan.cwd is not None:
         points.append((_real_path(plan.cwd), "folder",
                        plan.whole and plan.here or not (plan.paths or plan.folders)))
@@ -5631,6 +5637,11 @@ def _hook_resolve(plan, tool):
         # folder that nobody has linked yet, below the folders it names.
         roots = [p for p, may_write in plan.folders if may_write] or [plan.cwd]
         below |= {_real_path(d) for root in roots if root for d in _project_folders(_real_path(root))}
+    elif is_write and plan.whole and not plan.anywhere:
+        # `git pull` in a repository that has the paper in one of its folders
+        home = _real_path(pathlib.Path.home())
+        roots = {_real_path(r) for r in [*(p for p, may_write in plan.folders if may_write), *[plan.cwd] * plan.here] if r}
+        below |= {_real_path(d) for root in roots - {home, *home.parents} for d in _linked_below(root)}
     points += [(p, "folder", True) for p in sorted(below)]
     unclear, detail = {}, None
     # A folder is reported once, so start with what may be written.
@@ -5656,9 +5667,10 @@ def _hook_resolve(plan, tool):
             key = _sync_key(pid, folder)
             entry = projects.setdefault(key,
                                         {"key": key, "pid": pid, "folder": folder, "targets": [],
-                                              "written": [], "all": False})
+                                              "written": [], "named": False, "all": False})
             if what == "file":
                 entry["targets"].append(point)
+                entry["named"] = entry["named"] or point in named
                 if point in written:
                     entry["written"].append(point)
             entry["all"] = entry["all"] or (is_write and what == "folder" and may_write)
@@ -5953,7 +5965,7 @@ def _guard_write(key, entry, plan, data, report, before, reader):
     gone = web_removed_paths(key, folder)
     deleted = {names[p] for p in targets if _path_key(p) in deletes}
     rewritten = [p for p in targets if _path_key(p) not in deletes] if not plan.in_place else ()
-    if entry["all"] and not entry["targets"] and not plan.in_place:
+    if entry["all"] and (plan.unseen or not entry["named"]) and not plan.in_place:
         rewritten = after   # `cp ../draft/*.tex .`, or a script that builds the names
     rewritten = set(_overleaf_names(key, folder, rewritten, report).values())
     # Not a file that Overleaf no longer has: it may be deleted, and guard 2

@@ -4052,6 +4052,70 @@ class SharedFolderTests(SimTest):
         self.assertEqual(self.hook("Bash", command=f"grep -rn base '{self.folder.parent}'", cwd="/")[0], 0)
 
 
+class CommandWithoutNamesTests(SimTest):
+    """Commands that change LaTeX files which only a script, a copied folder or a repository knows."""
+    FILES = {"main.tex": "intro\n", "refs.bib": "r\n", "tables/t1.tex": "1\n", "tables/t2.tex": "2\n"}
+
+    def setUp(self):
+        super().setUp()
+        self.synced()
+        self.code = self.data.parent / "code"
+        self.put(self.code, {"out/tables/t1.tex": "new\n", "export.py": f"open('{self.folder.as_posix()}/tables/t1.tex', 'w').write('x')\n"})
+        for name in self.FILES:
+            self.hook("Read", name)
+
+    def put(self, folder, files):
+        for name, text in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+
+    def run_in(self, folder, command):
+        return self.hook("Bash", command=command, cwd=folder)[0]
+
+    def test_a_script_next_to_the_paper(self):
+        self.ol.web_append("tables/t1.tex", "WEB")
+        self.later(300)
+        self.assertEqual(self.run_in(self.code, "python3 export.py"), 2)
+        self.assertIn("WEB", self.read("tables/t1.tex"))
+        self.hook("Read", "tables/t1.tex")
+        self.assertEqual(self.run_in(self.code, "python3 export.py"), 0)
+
+    def test_a_change_of_another_file_does_not_stop_it(self):
+        self.ol.web_append("main.tex", "WEB")
+        self.later(300)
+        for command in ("python3 export.py", f"cp -r out/tables/ '{self.folder}/tables/'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_in(self.code, command), 0)
+                self.assertIn("WEB", self.read("main.tex"))
+
+    def test_a_paper_in_a_folder_of_a_repository(self):
+        """`git pull` changes the paper although the command names only the repository."""
+        for command in ("git pull", "git stash", "tar xzf new.tgz", "unzip -o new.zip", "git -C . reset --hard"):
+            with self.subTest(command=command):
+                self.ol.web_append("main.tex", command)
+                self.later(300)
+                self.assertEqual(self.run_in(self.folder.parent.parent, command), 2)
+                self.hook("Read", "main.tex")
+                self.assertEqual(self.run_in(self.folder.parent.parent, command), 0)
+        self.assertEqual(self.run_in(self.code, "git pull"), 0)
+
+    def test_text_that_was_pulled_earlier_and_not_read(self):
+        """What a copied folder or a script names does not stand for all that the command changes."""
+        self.ol.web_append("tables/t2.tex", "WEB")
+        self.later(300)
+        self.assertEqual(self.hook("Read", "main.tex")[0], 0)
+        self.assertIn("WEB", self.read("tables/t2.tex"))
+        self.put(self.code, {"loop.py": f"P = '{self.folder.as_posix()}'\nprint(open(P + '/main.tex').read())\n"
+                                        "for n in ('t1', 't2'):\n    open(f'{P}/tables/{n}.tex', 'w').write('x')\n"})
+        for command in ("python3 loop.py", f"find '{self.folder}' -name '*.tex' | python3 loop.py",
+                        f"sed s/1/2/ a.txt > out/tables/t2.tex; cp -r out/tables/ '{self.folder}/tables/'",
+                        f"python3 gen.py; cp out/tables/*.tex '{self.folder}/tables/'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_in(self.code, command), 2)
+        self.hook("Read", "tables/t2.tex")
+        self.assertEqual(self.run_in(self.code, "python3 loop.py"), 0)
+
+
 class CommandTests(SimTest):
     def run_cmd(self, fn, *args):
         out, err, old = io.StringIO(), io.StringIO(), (sys.stdout, sys.stderr)

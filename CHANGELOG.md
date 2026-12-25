@@ -9,12 +9,16 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
 - **Commands that name no LaTeX file were not checked at all.** `python3 export.py`,
   `bash build.sh`, `make`, `git pull`, `cp -r out/ tables/`, `tar x` or
   `sed -i s/a/b/ *` could overwrite a co-author's fresh edit. The hook now reads the
-  scripts that a command runs (Python, R, Stata, shell, notebooks and others, with the
-  files next to them that they import, and the Makefile), and it recognises commands
-  that change files in a folder or git repository with LaTeX files in it. It pulls
+  scripts that a command runs (Python, R, Stata, MATLAB, shell, PowerShell, batch files,
+  notebooks and others, with the files next to them that they import, the Makefile and
+  the Snakefile), and it recognises commands that change files in a folder or git
+  repository with LaTeX files in it, also when a linked project is one of its folders. It pulls
   first and blocks the command while there is a pulled file, which it would replace,
   that the agent has not read. A script that compiles the document gets the newest
   text, too. File names that a script takes from its data stay invisible.
+- **Files that the same command had just made were not expected in a copy.** After
+  `python3 gen.py && cp out/*.tex tables/`, only the files that `out/` had before were
+  checked.
 - **A script that copies a folder into the project was not recognised** when its
   code is in the command itself and also named a `.tex` file, for example
   `shutil.copytree(new, "tables")` followed by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
