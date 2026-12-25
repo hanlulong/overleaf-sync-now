@@ -1834,6 +1834,79 @@ class OverwrittenWebEditTests(SimTest):
         self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
         self.assertIn("goes on", self.read("main.tex"))
 
+    def late_when_left_alone(self, before):
+        """Somebody types in main.tex while the agent reads another file: before
+        the pull that replaces the agent's save, or after that save has arrived."""
+        self.later(1)
+        self.save("main.tex", self.MINE)
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.later(35)
+        said = self.hook("Read", "b.tex")[1] if before else ""
+        self.assertEqual(self.read("main.tex"), self.MINE)
+        self.later(35)
+        said += self.hook("Read", "main.tex")[1]
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(5)
+        self.ol.upload("main.tex", self.MINE)
+        self.later(20)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(15)
+        said += "" if before else self.hook("Read", "b.tex")[1]
+        self.later(35)
+        said += self.hook("Read", "main.tex")[1]
+        self.assertIn("goes on", self.read("main.tex"))
+        self.assertIn('"A web sentence."', said + self.later_checks("main.tex", "b.tex"))
+
+    def test_a_late_save_of_a_file_that_was_left_alone_before_the_pull(self):
+        self.late_when_left_alone(before=True)
+
+    def test_a_late_save_of_a_file_that_was_left_alone_after_it(self):
+        self.late_when_left_alone(before=False)
+
+    def test_a_replaced_save_that_arrives_late_next_to_a_figure(self):
+        self.ol.web("fig.pdf", "%PDF 1")
+        self.later(400)
+        self.sync()
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.later(1)
+        self.save("fig.pdf", "%PDF made here")
+        self.ol.web("fig.pdf", "%PDF from the web")
+        self.later(40)
+        self.sync()
+        self.save("main.tex", self.MINE)
+        self.ol.web("main.tex", self.WEB)
+        self.later(40)
+        self.sync()
+        self.assertEqual((self.read("main.tex"), self.read("fig.pdf")), (self.WEB, "%PDF from the web"))
+        self.later(5)
+        self.save("fig.pdf", "%PDF made here again")
+        self.dropbox("fig.pdf")
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        # Overleaf's history has no text of a figure.
+        self.patch("fetch_doc_versions",
+                   lambda pid, rel, *a: None if rel == "fig.pdf" else self.ol.doc_versions(rel, *a))
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.read("main.tex"), self.WEB)
+
+    def test_a_late_save_and_a_history_that_does_not_answer_in_time(self):
+        """What is known to have changed blocks a write, also if the hook stops during the question."""
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        known = []
+
+        def versions(pid, *a):
+            guarded = cli._RUNNING.get("guarded") or []
+            known.append([list(e["report"].get("pending") or ()) for e in guarded])
+            return self.ol.doc_versions(*a)
+        self.patch("fetch_doc_versions", versions)
+        self.hook("Edit", "main.tex")
+        self.assertEqual(known[0], [["main.tex"]])
+
     def test_a_replaced_save_that_was_put_back_on_purpose(self):
         self.replaced_by_a_pull()
         self.save("main.tex", self.MINE)
@@ -1858,6 +1931,41 @@ class OverwrittenWebEditTests(SimTest):
         said = self.hook("Read", "main.tex")[1]
         self.assertTrue(self.read("main.tex") == more or '"Typed after the pull."' in said, said)
 
+    def test_a_pulled_copy_that_arrives_during_a_later_download(self):
+        """The co-author types on. The third pull puts its text over a copy that
+        is still on its way, too, so nothing here is equal to Overleaf's text."""
+        texts = [self.FILES["main.tex"] + "Typed first." + more
+                 for more in ("\n", " Typed second.\n", " Typed second. Typed third.\n")]
+        self.later(100)
+        for text in texts:
+            self.ol.web("main.tex", text)
+            self.later(4)
+            if text is texts[-1]:
+                def download(pid):
+                    self.ol.upload("main.tex", texts[0])
+                    return self.ol.zip()
+                self.patch("download_zip", download)
+            said = self.hook("Edit", "main.tex")[1]
+            self.later(4)
+        self.assertEqual(self.read("main.tex"), texts[0])
+        self.assertIn("Typed third.", said + self.later_checks("main.tex"))
+
+    def test_our_other_computer_goes_back_to_a_text_of_this_one(self):
+        own = self.FILES["main.tex"] + "Version X.\n"
+        self.save("main.tex", own)
+        self.later(20)
+        self.dropbox("main.tex")
+        self.later(700)
+        self.ol.upload("main.tex", own + "A wrong claim.\n")
+        self.later(60)
+        self.hook("Read", "main.tex")
+        self.assertIn("A wrong claim.", self.read("main.tex"))
+        self.later(400)
+        self.ol.upload("main.tex", own)
+        self.later(60)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.read("main.tex"), own)
+
     def test_a_save_from_our_other_computer_after_such_a_pull_is_pulled(self):
         self.replaced_by_a_pull()
         self.later(400)
@@ -1881,6 +1989,39 @@ class OverwrittenWebEditTests(SimTest):
             self.assertNotIn("undone", self.hook("Read", "main.tex")[1])
             self.assertEqual(self.read("main.tex"), text)
 
+    def test_what_was_taken_out_long_before_a_late_save_is_no_loss(self):
+        def agent(change):
+            if self.hook("Edit", "main.tex")[0]:    # asks once about the replaced save
+                self.later(60)
+                self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.save("main.tex", change(self.read("main.tex")))
+        agent(lambda t: t + "Not sent yet.\n")
+        first = self.read("main.tex")
+        self.later(1)
+        self.ol.web_append("main.tex", "A web sentence.")
+        self.later(40)
+        said = self.hook("Read", "main.tex")[1]                 # pulled over the first save
+        self.assertIn("main.tex", (self.data / "late.json").read_text())
+        self.save("main.tex", first)                            # and taken out on purpose
+        self.later(20)
+        self.dropbox("main.tex")
+        said += self.later_checks("main.tex")
+        self.later(600)
+        agent(lambda t: t + "By the agent.\n")
+        late = self.read("main.tex")
+        self.later(2)
+        self.ol.web_append("main.tex", "Typed much later.")
+        self.later(40)
+        said += self.hook("Read", "main.tex")[1]
+        self.assertIn("much later", self.read("main.tex"))
+        self.later(5)
+        self.ol.upload("main.tex", late)
+        self.later(40)
+        said += self.hook("Read", "main.tex")[1]
+        self.dropbox("main.tex")
+        self.assertNotIn('"A web sentence."', said + self.later_checks("main.tex"))
+        self.assertIn("much later", self.ol.docs["main.tex"])
+
     def test_few_questions_about_late_saves(self):
         names = [f"s{i:02}.tex" for i in range(15)]
         for name in names:
@@ -1890,17 +2031,21 @@ class OverwrittenWebEditTests(SimTest):
         asked = []
         self.patch("fetch_doc_versions", lambda pid, *a: asked.append(a) or self.ol.doc_versions(*a))
 
-        def round_trip(names, ago):
-            """All saved here, `ago` seconds later changed on the web, pulled and changed here."""
+        def round_trip(late):
+            """All saved here, changed on the web, pulled and changed here. Do the
+            saves reach Overleaf before the web edits, or only after the pull?"""
             for name in names:
                 self.append(name, "Local.")
-                self.dropbox(name)
-            self.later(ago)
+            saved = {name: self.read(name) for name in names}
             for name in names:
+                if not late:
+                    self.dropbox(name)
                 self.ol.web_append(name, "Web.")
             self.later(100)
             self.sync()
             for name in names:
+                if late:
+                    self.ol.upload(name, saved[name])
                 self.append(name, "Agent.")
             self.later(20)
             for name in names:
@@ -1909,8 +2054,10 @@ class OverwrittenWebEditTests(SimTest):
             asked.clear()
             self.assertEqual(self.hook("Read", "main.tex")[0], 0)
             return len(asked)
-        self.assertEqual(round_trip(names[:10], 3600), 0)   # these arrived long ago
-        self.assertEqual(round_trip(names, 5), cli.HISTORY_MAX_QUESTIONS)
+        names, every = names[:cli.HISTORY_MAX_QUESTIONS // 2], names
+        self.assertEqual(round_trip(late=False), 0)     # known from the pull: these had arrived
+        names = every
+        self.assertEqual(round_trip(late=True), cli.HISTORY_MAX_QUESTIONS)
 
     def test_a_loss_before_the_history_page_begins(self):
         self.race(self.WEB, self.MINE)
@@ -1920,6 +2067,22 @@ class OverwrittenWebEditTests(SimTest):
         self.assertGreater(self.ol.updates()["updates"][-1]["fromV"], self.version())
         self.later(3600)
         self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+
+    def test_many_old_edits_that_nobody_lost_bring_no_warning(self):
+        """After days on another computer the longer page has more web edits
+        followed by a save than are checked."""
+        for i in range(40):
+            self.later(400)
+            self.ol.web_append("main.tex", f"Web {i}.")
+            self.later(400)
+            self.ol.upload("main.tex", self.ol.docs["main.tex"] + f"From the laptop {i}.\n")
+        for i in range(30):
+            self.later(400)
+            self.ol.web_append("b.tex", f"Line {i}.")
+        self.later(3600)
+        text = self.hook("Read", "main.tex")[1]
+        self.assertIn("pulled", text)
+        self.assertNotIn("could not be checked", " ".join(text.split()))
 
     def test_the_longer_page_does_not_change_what_is_pulled(self):
         self.ol.web("main.tex", self.WEB)
