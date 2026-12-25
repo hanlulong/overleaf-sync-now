@@ -885,12 +885,16 @@ class CommandTableTests(PlanCase):
             (new / name).write_text("x")
         copies = ("shutil.copytree('@O/new', 'sections', dirs_exist_ok=True)",
                   "shutil.copytree('@O/new', join('@P', 'sections'), dirs_exist_ok=True)",
+                  "R = '@P'; shutil.copytree('@O/new', f'{R}/sections', dirs_exist_ok=True)",
+                  "R = '@P'; shutil.copytree('@O/new', R + '/sections', dirs_exist_ok=True)",
+                  "S, R = '@O/new', '@P'; os.system(f'cp -r {S}/. {R}/sections/')",
                   "subprocess.run(['cp', '-R', '@O/new/', 'sections/'])",
                   "os.system('cp -R @O/new/. sections/')",
                   "os.system('rm -r sections; mv @O/new sections')",
                   "shutil.rmtree('sections'); shutil.move('@O/new', 'sections')")
         names = ("for n in json.load(f): open('sections/' + n, 'w').write('x')",
                  "for n in names: (Path('sections') / n).write_text('x')",
+                 "R = '@P'\nfor n in names: open(f'{R}/sections/{n}', 'w').write('x')",
                  "for n in f.read().split(): shutil.copy('@O/new/' + n, 'sections')")
         for code in copies + names:
             with self.subTest(code=code):
@@ -906,6 +910,40 @@ class CommandTableTests(PlanCase):
                          f"    open(n + '.tex', 'w').write('x'){edit}\nE")
         self.assertTrue(plan.whole)
 
+    def test_code_that_names_a_folder_but_no_latex_file_may_write_any(self):
+        # The folder says only where some of the files go.
+        node = "for (const n of names) fs.copyFileSync(`${s}/${n}.tex`, `sections/${n}.tex`); const s = '@O'"
+        for command in ("python3 - <<'E'\nmkdir('sections')\nfor n in json.load(f): open(n, 'w')\nE\nlatexmk main.tex",
+                        "python3 - <<'E'\nS = '@O'\nshutil.copytree(S, f'{R}/x')\nE\nlatexmk main.tex",
+                        f"node - <<'E'\n{node}\nE", f"node - <<'E'\n{node}; edit('main.tex')\nE"):
+            with self.subTest(command=command):
+                self.assertTrue(self.plan(command).whole)
+
+    def test_a_folder_in_a_shell_string_does_not_say_where_other_names_are(self):
+        # ./intro.tex is not there yet, so the other names may be anything, too.
+        plan = self.plan("python3 - <<'E'\nos.system('cp -r @O/. sections/')\nopen('intro.tex', 'w')\n"
+                         "for n in json.load(f): open(n, 'w')\nE")
+        self.assertTrue(plan.whole)
+
+    def test_a_folder_with_too_many_files_to_list(self):
+        many = self.paper / "many"
+        many.mkdir()
+        self.addCleanup(shutil.rmtree, many)
+        for i in range(hook_targets._MAX_MATCHES + 1):
+            (many / f"t{i}.tex").write_text("x")
+        plan = self.plan("python3 - <<'E'\nshutil.copytree('@O/build', '@P/many')\nopen('@P/main.tex', 'a')\nE", self.out)
+        self.assertTrue(plan.whole and dict(plan.folders)[many])
+
+    def test_code_does_not_look_through_the_home_folder(self):
+        with mock.patch.dict(os.environ, HOME=str(self.out.parent), USERPROFILE=str(self.out.parent)), \
+                mock.patch.object(hook_targets.os, "walk", side_effect=os.walk) as walk:
+            for name in ("~", "/"):
+                self.plan(f"python3 - <<'E'\nh = expanduser('{name}')\nshutil.copytree(h + 'x', 'sections')\n"
+                          "open('main.tex', 'a')\nE")
+        walked = {pathlib.Path(call.args[0]) for call in walk.call_args_list}
+        self.assertTrue(walked)
+        self.assertFalse(walked & {self.out.parent, *self.out.parent.parents})
+
     def test_code_that_copies_no_latex_file_or_inserts_an_input_line(self):
         for name in ("figures", "plots"):
             (self.paper / name).mkdir()
@@ -913,7 +951,10 @@ class CommandTableTests(PlanCase):
             (self.paper / name / "a.pdf").write_text("x")
         for code in ("shutil.copytree('plots', 'figures', dirs_exist_ok=True)", "shutil.copy('@O/a.pdf', 'figures')",
                      "s = s.replace('A', r'\\input{sections/intro}')", "os.makedirs('figures', exist_ok=True)",
-                     "s = re.sub(r'\\\\input\\{sections/old\\}', '', s)"):
+                     "s = re.sub(r'\\\\input\\{sections/old\\}', '', s)",
+                     "print(re.findall(r'\\\\input\\{(.*?)\\}', s))",
+                     "for f in re.findall(r'\\\\includegraphics\\{(.*?)\\}', s): check(f)",
+                     "os.makedirs(f'{R}/sections', exist_ok=True)"):
             with self.subTest(code=code):
                 plan = self.plan(f"python3 - <<'E'\n{code}\nopen('main.tex', 'w').write(s)\nE")
                 self.assertEqual([p for p in plan.written if p.exists()], [self.paper / "main.tex"])

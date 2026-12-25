@@ -995,10 +995,16 @@ _CODE_COMMAND_RE = re.compile(
     r"(?:cd|cp|gcp|mv|rm|mkdir|rsync|ditto|tar|unzip|xcopy|robocopy|(?:Copy|Move|Remove)-Item)\s", re.IGNORECASE)
 # Code that looks for the files that a document includes, r"\\input\{(.*?)\}", and
 # that writes files; code that asks for its arguments; code that copies a file.
-_CODE_INPUTS_RE = re.compile(r"(?:input|include|subfile)[)|\w?:]{0,40}(?:\\s[*+?]{0,2})?(?:\\\\?\{|\[\{\])")
-_CODE_FINDS_RE = re.compile(r"\b(?:findall|finditer|matchAll|g?regexpr|regmatches|str_match_all|str_extract_all)\b|\.scan\b")
+_CODE_INPUTS_RE = re.compile(r"(?:input|include(?!graphics)|subfile)[)|\w?:]{0,40}(?:\\s[*+?]{0,2})?(?:\\\\?\{|\[\{\])")
+_CODE_FINDS_RE = re.compile(   # not `print(re.findall(...))`
+    r"(?<!print\(re\.)(?<!len\(re\.)\b(?:findall|finditer|matchAll|g?regexpr|regmatches|str_match_all|str_extract_all)\b"
+    r"|\.scan\b")
 _CODE_WRITES_RE = re.compile(r"[\"'][wax]b?\+?[\"']|\bwrite|\bcopy|\brename|\.replace\(\w")
 _CODE_ARGS_RE = re.compile(r"\bargv\b|\bARGV\b|\bcommandArgs\b|\bargparse\b|\bfileinput\b|\$[1-9@]")
+# JavaScript's `sections/${n}.tex`, and "tables" in f"{ROOT}/tables/{name}".
+_CODE_TEMPLATE_RE = re.compile(r"`[^`\n]{0,400}\$\{[^`\n]{0,400}\.(?:%s)`" % "|".join(LATEX_EXTS), re.IGNORECASE)
+_CODE_BELOW_RE = re.compile(r"[\"'`][$#]?\{[^{}\n]{1,80}\}/([^\"'`{}\n]{1,200})(?=([\"'`]|/[$#]?\{))")
+_CODE_START_RE = re.compile(r"[$#]?\{[^{}\s]{1,80}\}/")
 _CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
 _AWK_STRING_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?')
 _AWK_PATTERN_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?|/(?:\\.|[^/\\\n])+/')
@@ -1117,6 +1123,7 @@ class _Command:
         self.edits_only = True    # see HookPlan.in_place
         self.by_line = True       # see HookPlan.by_line
         self.paths, self.folders, self.shown = {}, {}, {}
+        self.crowded = set()      # folders with too many LaTeX files to list
         self.listed = set()       # folders a command reads or prints names from
         self.guessed = False      # a write takes its file name from such text
         self.printing = []        # (path, all of it?), if the rest of the pipeline prints it
@@ -1895,13 +1902,21 @@ class _Command:
             return [], False
         included = all(r.search(text) for r in (_CODE_INPUTS_RE, _CODE_FINDS_RE, _CODE_WRITES_RE))
         text, modes = _CODE_MODE_RE.subn(r"\1", _MACRO_RE.sub(" ", text))
-        found, known, dirs = {}, not (modes or included or _CODE_LISTS_RE.search(text)), list(dirs)
+        unclear = modes or included or _CODE_LISTS_RE.search(text) or _CODE_TEMPLATE_RE.search(text)
+        found, known, dirs = {}, not unclear, list(dirs)
         strings = list(dict.fromkeys(m.group(2) for m in itertools.islice(_CODE_FOLDER_RE.finditer(text), 200)))
         copies, asks = _CODE_COPIES_RE.search(text), _CODE_ARGS_RE.search(text)
         given = () if asks else set(map(self.plain_path, dirs))   # folders that it was only started with
-        for command in [s for s in strings if _CODE_COMMAND_RE.match(s)]:   # `os.system("cp -R new/ tables/")`
-            words = dict.fromkeys(re.split(r"[\s;&|()]+", command))
-            strings += [w for w in words if w[:1] not in ("-", "") and w not in strings]
+        below = [m.group(1) for m in itertools.islice(_CODE_BELOW_RE.finditer(text), 200) if copies or "{" in m.group(2)]
+        # `os.system("cp -R new/ tables/")`, f"cp -R {SRC}/. {ROOT}/tables/"
+        commands = [s for s in strings if _CODE_COMMAND_RE.match(s)]
+        for word in (w for command in commands for w in re.split(r"[\s;&|()]+", command)):
+            if len(below) > _MAX_MATCHES:
+                known = False
+                break
+            below += [_CODE_START_RE.sub("", word)] * (word[:1] not in ("-", ""))
+        if copies:   # ROOT + "/tables"
+            below += [s.lstrip("/") for s in strings if s[:1] == "/" and not self.is_dir(pathlib.Path(s))]
         above = [d.parent for d in self.dirs] if _CODE_PARENT_RE.search(text) else []   # `Path.cwd().parent`
         home = _expand_user("~") if _CODE_HOME_RE.search(text) else "~"
         if home != "~":
@@ -1935,6 +1950,11 @@ class _Command:
         # `Path("PROJ") / "sections" / "intro.tex"` is not ./sections/intro.tex.
         starts = [d for d in dict.fromkeys(map(self.plain_path, dirs)) if d not in self.dirs]
         within = self.joined(starts, strings)
+        # Folders that it copies into. They say nothing about where other names are.
+        filled = [f for word in dict.fromkeys(filter(None, below)) for f in self.folder_of(word.translate(_QUOTED))]
+        filled += self.joined(starts, below)[len(starts):] if below else []
+        for folder in filled:
+            self.folder(folder, True)
         dirs += within
         here = [d for d in self.dirs if d in into or {".", "./"}.intersection(strings)]
         named = {d: [d, *(p for p in within if d in p.parents)] for d in [*starts, *here] if d != d.parent}
@@ -1963,29 +1983,34 @@ class _Command:
                 found.update(dict.fromkeys(there))
                 if known and there:
                     self.in_each(word, named, found)
-        if known:
-            within = [d for d in within if d not in given]
-            known = self.in_folders([*into, *within, *here], copies, landed, found)
+        if known and found:   # a script that names no LaTeX file may write any
+            folders = [*into, *(d for d in within if d not in given), *here, *filled]
+            known = self.in_folders(folders, copies, landed, found)
         return list(found), known
 
     def in_folders(self, folders, copies, landed, found):
         """Add to `found` the files that code may write in the folders it names
         without naming the files: `copytree("new", "tables")`, `open("tables/" +
         name, "w")`. False when a folder is too big to say."""
-        folders = list(dict.fromkeys(map(self.plain_path, folders)))
+        home = self.plain_path(_expand_user("~"))   # "~" and "a/b".split("/") name no folder to look through
+        folders = [f for f in dict.fromkeys(map(self.plain_path, folders)) if f not in (home, *home.parents)]
         named = landed | {parent for p in found if self.stat(p) for parent in p.parents}
         for folder in folders:
             if folder not in named and folder not in self.dirs:
                 inside = self.latex_in(folder)
-                if inside is None and any(folder in (d, *d.parents) or d in folder.parents for d in self.dirs):
+                if folder in self.crowded or inside is None and any(
+                        folder in (d, *d.parents) or d in folder.parents for d in self.dirs):
                     return False
                 found.update(dict.fromkeys(inside or ()))
         for source in folders if copies else ():
+            if self.latex_in(source) is None and source in self.crowded:
+                return False
             names = [p.relative_to(source) for p in self.latex_in(source) or ()]
-            for folder in folders:
-                if folder != source:
-                    both = [folder / part / n for n in names for part in ("", source.name)]
-                    found.update(dict.fromkeys(p for p in both if self.stat(p) or self.is_dir(p.parent)))
+            for folder in (f for f in folders if f != source):
+                both = [folder / part / n for n in names for part in ("", source.name)]
+                found.update(dict.fromkeys(p for p in both if self.stat(p) or self.is_dir(p.parent)))
+                if len(found) > _MAX_MATCHES * 3:
+                    return False
         return True
 
     def joined(self, folders, names):
@@ -2433,6 +2458,8 @@ class _Command:
                 seen += len(files) + 1
                 found += [pathlib.Path(root) / f for f in files if _is_latex_path(f)]
                 if seen > _MAX_STATS or len(found) > _MAX_MATCHES:
+                    if len(found) > _MAX_MATCHES:
+                        self.crowded.add(folder)
                     found = None
                     break
             self.trees[folder] = found

@@ -1668,6 +1668,17 @@ def _older_here(path, when):
         return False
 
 
+def _differs_there(project_id, folder, rel, from_v, to_v):
+    """Is Overleaf's text another one than the local file's? Then the save that it
+    has is not the upload of this very file. False without an answer."""
+    texts = fetch_doc_versions(project_id, rel, from_v, to_v)
+    try:
+        here = _read_bytes(pathlib.Path(folder) / rel)
+    except OSError:
+        return False
+    return bool(texts) and _digest(rel, texts[1].encode("utf-8", "replace")) != _digest(rel, here)
+
+
 def _put_here_text(paths):
     return (f"{_names(paths)} was put here a moment ago, and Overleaf has another save of it; "
             f"the next sync after two minutes pulls that one if it is still there")
@@ -2526,7 +2537,8 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
         elsewhere -= put_here
         report["put_here"] = sorted(put_here)
         saved = (_overleaf_change_times(new) or {}).get("paths", {})
-        report["saved_since"] = [p for p in report["put_here"] if _older_here(pathlib.Path(folder) / p, saved.get(p, 0))]
+        report["saved_since"] = [p for p in report["put_here"] if _older_here(pathlib.Path(folder) / p, saved.get(p, 0))
+                                 and _differs_there(project_id, folder, p, cached_toV, latest_toV)]
     # None = compare every file: on a first sync, with --force, or when the
     # last synced version is older than this page of the history.
     need_paths = known | elsewhere if (not force and all_covered) else None

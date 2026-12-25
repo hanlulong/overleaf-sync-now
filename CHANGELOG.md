@@ -13,14 +13,17 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   folder that a script names are guarded now, unless the script shows which file
   it writes there. The same goes for file names that it takes from data
   (`open("tables/" + name, "w")`), for `cp -R` and `rsync` started from a script,
-  for scripts that rewrite the files a document includes with `\input`, and for a
-  file name given as an argument when the script itself adds the folder.
+  for scripts that rewrite the files a document includes with `\input`, for
+  JavaScript names such as `` `sections/${n}.tex` ``, and for a file name given as
+  an argument when the script itself adds the folder. A harmless script that only
+  mentions such a folder can be blocked once, until the agent has read the files.
 
 ### Fixed: other
 
 - **The hook says so when a newer save from your other computer is known but not
   here yet.** If the local file had been moved or had got another attribute in the
-  last two minutes, an edit went through without a word. `sync` already said it.
+  last two minutes, an edit went through without a word. The file is still pulled
+  after these two minutes, as before.
 
 ## 0.6.0 — 2026-12-25
 

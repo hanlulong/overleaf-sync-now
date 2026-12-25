@@ -1650,8 +1650,10 @@ class OtherPeoplesDropboxTests(SimTest):
         self.later(5)
         self.dropbox("main.tex")
         for _ in range(5):
-            self.later(40)
+            self.later(20)
             self.assertEqual(self.hook("Read", "main.tex"), (0, ""))
+            self.later(20)
+            self.assertEqual(self.hook("Edit", "main.tex"), (0, ""))   # Overleaf's newer save is this very text
             self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (text, text))
         self.assertEqual(self.version(), self.ol.version)
 
