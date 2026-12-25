@@ -2723,6 +2723,8 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
                           {} if bootstrap else _known_versions(key), {} if bootstrap else _seen_versions(key)),
         version=latest_toV, synced=checked_until, waiting=waiting,
     )
+    # A replaced text that this pull brings back here: it reached Overleaf just before the download.
+    since.update({p: min(v, since.get(p, v)) for p, v in report.pop("came_back", {}).items()})
     if checked_until is not None:
         page = None
         if all(isinstance(u.get("fromV"), int) and u["fromV"] > checked_until for u in updates):
@@ -3284,6 +3286,9 @@ def _extract_files(zip_bytes, folder, paths, protect_recent_seconds=PROTECT_RECE
                     if unsent == "yes":
                         _update_pending(_replaced_file(), key, add={rel: backup})
                         noted.append(rel)
+                    came_back = _late_texts(key).get(rel, {}).get(web, [None])[0]
+                    if came_back is not None:
+                        report.setdefault("came_back", {})[rel] = came_back
                     # A copy that was pulled a moment ago goes to Overleaf, too.
                     if synced is not None and _is_latex_path(rel) and not arrived and (
                             unsent != "no" or _fresh(mtime, DROPBOX_DELIVERY_SECONDS)):

@@ -2060,6 +2060,34 @@ class OverwrittenWebEditTests(SimTest):
         self.later(100)
         self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
 
+    def test_a_late_save_that_the_next_pull_brings_back_here(self):
+        """It reaches Overleaf between the answer of /updates and the download."""
+        for sent in (False, True):   # had the first pulled copy arrived?
+            with self.subTest(sent=sent):
+                self.replaced_by_a_pull()
+                if sent:
+                    self.dropbox("main.tex")
+                self.later(3)
+                self.ol.web_append("main.tex", "The co-author goes on.")
+                self.later(100)
+                real, late = cli.download_zip, [self.MINE]
+
+                def download(pid):
+                    if late:
+                        self.ol.upload("main.tex", late.pop())
+                    return real(pid)
+                cli.download_zip = download
+                said = self.hook("Read", "main.tex")[1]
+                cli.download_zip = real
+                self.assertEqual((late, self.read("main.tex")), ([], self.MINE))
+                said += self.later_checks("main.tex")
+                self.assertEqual(said.count('"A web sentence."'), 1, said)
+                self.later(3600)
+                self.ol.web("main.tex", self.FILES["main.tex"])
+                self.later(100)
+                self.hook("Read", "main.tex")
+                self.later(3600)
+
     def test_few_and_only_recent_texts_are_noted(self):
         late = self.data / "late.json"
         late.write_text(json.dumps({"e" * 24: {"old.tex": {"d" * 64: [None, self.clock.now - 3600]}}}))
