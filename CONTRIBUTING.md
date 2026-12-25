@@ -37,7 +37,7 @@ The unit test suite under `tests/` covers the project resolver, marker handling,
 python -m unittest discover tests
 ```
 
-Tests must pass before opening a PR; CI (`.github/workflows/ci.yml`) runs them across Python 3.10–3.15, on every push and pull request and once a week. Anything touching `_atomic_write_text`, `_extract_files`, the resolver (`_resolve_by_name`, `_autolink_resolve`, `_disambiguate_by_fingerprint`), `refresh_project`, `cmd_hook`, the install/uninstall hook surgery, or the index format should add a test.
+Tests must pass before opening a PR; CI (`.github/workflows/ci.yml`) runs them on Linux (Python 3.10–3.15) and Windows, on every pull request, every push to `master` and once a week. The macOS jobs run only when started by hand (Actions > CI > Run workflow), because GitHub often has no free macOS runner. Anything touching `_atomic_write_text`, `_extract_files`, the resolver (`_resolve_by_name`, `_autolink_resolve`, `_disambiguate_by_fingerprint`), `refresh_project`, `cmd_hook`, the install/uninstall hook surgery, or the index format should add a test.
 
 ## Style
 
@@ -52,7 +52,7 @@ Tests must pass before opening a PR; CI (`.github/workflows/ci.yml`) runs them a
 
 | Area | Why |
 |---|---|
-| macOS / Linux end-to-end testing | Developed on Windows. CI runs the install + unit-test matrix on Linux/macOS/Windows, but there's no real Overleaf round-trip (the suite is hermetic). |
+| macOS / Linux end-to-end testing | Developed on Windows. CI runs the install + unit-test matrix on Linux and Windows (macOS on demand), but there's no real Overleaf round-trip (the suite is hermetic). |
 | Self-hosted Overleaf / Server Pro | The `BASE` URL is hardcoded to `https://www.overleaf.com`. Needs a `--base-url` (or env var) and a way to flow it through every HTTP call. |
 | Background poller | A daemon mode that polls Overleaf periodically and triggers Dropbox sync, for users who want fresh files without an active AI session. |
 | PyPI publishing | Currently install is git-only. PyPI makes `pip install overleaf-sync-now` work for users who don't want `uv`. |
@@ -71,6 +71,6 @@ Small focused PRs are easier to review than large ones. If you're touching the a
 ## Releasing (maintainers)
 
 1. Bump `__version__` in `src/overleaf_sync_now/__init__.py` (single source) and the `version`/`date-released` in `CITATION.cff`. Also bump the `@v<version>` install pins in `README.md` and `docs/operations.md`, and the versioned `blob/v<version>/` doc links in `src/overleaf_sync_now/SKILL.md` (a test checks all three against `__version__`).
-2. Update CHANGELOG.md with the date.
+2. Update CHANGELOG.md with the date. Run the tests on a Mac, with Python 3.12 and the newest supported version: CI does not do this by itself.
 3. Right after the release PR is merged, tag the merged master commit with an annotated tag and push it: `git tag -a v<version> -m 'v<version>'`, then `git push origin v<version>`.
 4. CI runs the test + build matrix; users upgrade as described in [docs/operations.md](docs/operations.md#upgrading).
