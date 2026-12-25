@@ -429,6 +429,33 @@ class ShellAndPatchCoverageTests(_HookHarness):
         self.assertEqual(len(self.refresh_calls), 1)
 
 
+    def test_commands_that_name_no_latex_file(self):
+        """The web text is pulled first, and what would replace a pulled file has to wait."""
+        folder, code = self.project("Paper", files=("main.tex", "tables/t.tex")), self.base / "code"
+        (code / "out").mkdir(parents=True)
+        (code / "out/t.tex").write_text("NEW")
+        (code / "gen.py").write_text(f"open('{folder.as_posix()}/tables/t.tex', 'w').write('x')\n")
+        (code / "other.py").write_text("print('no paper here')\n")
+        (folder / "fix.sh").write_text("for f in tables/*.tex; do sed -i s/a/b/ $f; done\n")
+        (folder / "build.sh").write_text("latexmk -pdf main.tex\n")
+        (folder / "Makefile").write_text("tables:\n\tcp ../code/out/* tables/\n")
+        (folder / ".git").mkdir()
+        self.on_refresh = lambda pid, f: (f / "tables/t.tex").write_text("NEWER WEB CONTENT")
+        for cwd, command, blocked in (
+                (code, "python3 gen.py", True), (code, f"cp -r out/ '{folder}/tables/'", True), (folder, "bash fix.sh", True),
+                (folder, "make tables", True), (folder, "git pull", True), (folder, "sed -i s/a/b/ tables/*", True),
+                (folder, "bash build.sh", False)):
+            with self.subTest(command=command):
+                (folder / "tables/t.tex").write_text("OLD")
+                result, err = self.run_hook({"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": command}})
+                self.assertEqual((result, len(self.refresh_calls)), (2 if blocked else 0, 1), err)
+                self.assertEqual("pulled into tables/t.tex" in err, blocked, err)
+                self.refresh_calls.clear()
+        for cwd, command in ((code, "python3 other.py"), (code, "git pull"), (folder, "git status"), (folder, "rm -rf build")):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook({"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": command}})[0], 0)
+                self.assertEqual(self.refresh_calls, [])
+
     def test_script_text_that_names_the_project_from_another_folder(self):
         folder = self.project("Paper", files=("main.tex", "b.tex"))
         self.on_refresh = lambda pid, f: (f / "main.tex").write_text("NEWER WEB CONTENT")

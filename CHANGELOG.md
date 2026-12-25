@@ -6,9 +6,18 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
 
 ### Fixed: text could be lost
 
+- **Commands that name no LaTeX file were not checked at all.** `python3 export.py`,
+  `bash build.sh`, `make`, `git pull`, `cp -r out/ tables/`, `tar x` or
+  `sed -i s/a/b/ *` could overwrite a co-author's fresh edit. The hook now reads the
+  scripts that a command runs (Python, R, Stata, shell, notebooks and others, with the
+  files next to them that they import, and the Makefile), and it recognises commands
+  that change files in a folder or git repository with LaTeX files in it. It pulls
+  first and blocks the command while there is a pulled file, which it would replace,
+  that the agent has not read. A script that compiles the document gets the newest
+  text, too. File names that a script takes from its data stay invisible.
 - **A script that copies a folder into the project was not recognised** when its
-  code is in the command itself (`python3 -c`, a heredoc) and also named a `.tex` file, for example `shutil.copytree(new, "tables")` followed
-  by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
+  code is in the command itself and also named a `.tex` file, for example
+  `shutil.copytree(new, "tables")` followed by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
   edit in `tables/` could be overwritten without a warning. The LaTeX files in a
   folder that a script names are guarded now, unless the script shows which file
   it writes there. The same goes for file names that it takes from data
@@ -27,8 +36,9 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
 
 ### Changed
 
-- A harmless script that only mentions a folder with LaTeX files can be blocked
-  after a co-author's edit in that folder, until the agent has read the files. If a
+- A script, `make` or `git pull` can now be blocked after a co-author's edit, until
+  the agent has read the pulled files; so can a harmless script that only mentions a
+  LaTeX file or a folder with some. Python code that surely only reads is not. If a
   file in it was deleted or renamed on Overleaf, it is blocked until the old local
   copy is gone.
 - `sync --force` started in a subfolder of a project changes nothing and says so. It
@@ -39,8 +49,8 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
 - The README said to restore a backup by copying the file back. That also undoes
   the web edits that the pull had brought, on Overleaf too. It now says to copy the
   passages that are missing.
-- Named as a limitation: the hook does not open script files, and what a command
-  that it cannot see overwrites right after a `sync` is not reported.
+- Named as a limitation: what a command that the hook cannot see overwrites right
+  after a `sync` is not reported.
 - The README is easier to read: the login, the limitations, removing the tool.
 
 ## 0.6.0 — 2026-12-25

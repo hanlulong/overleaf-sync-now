@@ -285,7 +285,7 @@ WRITES = [
     ("install -m 644 old.tex sections", "old.tex|sections/old.tex", ""),
     ("rsync -a old.tex sections/", "old.tex|sections/old.tex", ""),
     ("cd sections && cp /nowhere/main.tex ../", "/nowhere/main.tex|sections/../main.tex", ""),
-    ("cp -r sections /tmp; cp a main.tex", "main.tex", "whole"),
+    ("python3 x.py; cp -r sections /tmp; cp a main.tex", "main.tex", "whole"),
     ("mkdir t; cp a t/x; cp -R t/. .; cat main.tex", "main.tex", "whole"),
     ("cp /nowhere/main.{bib,tex} .", "/nowhere/main.bib|/nowhere/main.tex|main.bib|main.tex", ""),
     # nested and wrapped commands
@@ -466,7 +466,8 @@ OUTSIDE = [
     ("cp draft.tex @E/", "write", "draft.tex|@P/draft.tex", ""),
     ('mv draft.tex "@P"', "write", "draft.tex|@P/draft.tex", ""),
     ('cp build/*.tex "@P/"', "write", "build/tab.tex|@P/tab.tex", "@O/build"),
-    ('rsync -a --include="*.tex" build/ "@P/"', "write", "", "@O/build|@P+"),
+    ('rsync -a --include="*.tex" build/ "@P/"', "write", "@P/tab.tex|@P/build/tab.tex", "@O/build"),
+    ('rsync -a --delete --include="*.tex" build/ "@P/"', "write", "", "@O/build|@P+"),
     ('rsync -av /nowhere/*.tex "@P/"', "write", "", "@P+"),
     ('find "@P" -name "*.tex" -exec sed -i s/a/b/ {} +', "write", "", "@P+"),
     ('find "@P" -name "*.tex"', "read", "", "@P"),
@@ -732,7 +733,8 @@ class CommandTableTests(PlanCase):
                 ("rsync -av 'host:out/*.tex' \"@P/sections/\"", "", True),
                 ('scp -r host:out "@P/sections"; ls "@P"/*.tex', "", True),
                 ('docker cp box:/tmp/main.tex "@P/"', "@P/main.tex", False),
-                ('ditto build "@P"; ls "@P"/*.tex', "", True),
+                ('ditto build "@P"; ls "@P"/*.tex', "@P/tab.tex", False),
+                ('make; ditto build "@P"; ls "@P"/*.tex', "", True),
                 ('gcp draft.tex "@P/"', "@P/draft.tex", False),
                 ('rclone copyto remote:out/main.tex "@P"', "@P/main.tex", True),
                 ('python3 export.py build/tab.tex "@P"', "@P/tab.tex", True),
@@ -1057,7 +1059,7 @@ class NoMentionTests(PlanCase):
         for command in ("rg theorem", "grep -rn 'Assumption 2' .", "grep -R foo sections", "ag foo", "ack foo",
                         "git grep foo", "cat sections/*", "head -5 sections/*", "tail -n 3 sections/*",
                         "latexmk -pdf main", "latexmk", "pdflatex main", "xelatex main", "lualatex main",
-                        "tectonic main", "cd sections && rg foo", "rg -l foo | xargs sed -i s/a/b/",
+                        "tectonic main", "cd sections && rg foo", "rg -l foo | xargs grep bar",
                         "timeout 60 latexmk -pdf main 2>&1 | tail"):
             with self.subTest(command=command):
                 plan = self.plan(command)
@@ -1082,10 +1084,148 @@ class NoMentionTests(PlanCase):
                 self.assertIsNone(self.plan(command).kind)
 
     def test_the_rest_is_not_ours(self):
-        for command in ("ls", "git pull", "git checkout .", "python3 fix.py", "cat notes.txt", "ls | grep foo",
+        for command in ("ls", "git status", "git commit -am x", "python3 fix.py", "cat notes.txt", "ls | grep foo",
                         "ps aux | rg latex", "echo latexmk", "grep foo notes.txt", "rm -rf build", ""):
             with self.subTest(command=command):
                 self.assertEqual(cli._hook_plan(self.payload(command))[:3], (None, [], None))
+
+
+class NoNameTests(unittest.TestCase):
+    """Commands that change LaTeX files without naming one, run in the project
+    (P) or in the folder with the code next to it (C)."""
+    FILES = {
+        "P/main.tex": "Text.", "P/sections/intro.tex": "intro", "P/refs.bib": "", "P/tables/t1.tex": "1", "P/notes.md": "n",
+        "P/figures/a.pdf": "x", "P/build/x.aux": "x",
+        "P/Makefile": "MAIN = main\nall: pdf\n\npdf: tables $(MAIN).pdf\n\n%.pdf: %.tex\n\tlatexmk -pdf $<\n\n"
+                      "tables:\n\t@cp ../C/out/*.tex $@/\n\nclean:\n\trm -f *.aux *.log\n\n"
+                      "deep:\n\t$(MAKE) tables\n\nstyle:\n\tfor f in sections/*; do \\\n\t  sed -i s/a/b/ $$f; done\n",
+        "P/fix.py": "s = open('main.tex').read()\nopen('main.tex', 'w').write(s.upper())\n",
+        "P/words.py": "import re, sys\ntext = open('main.tex').read()\nprint(len(re.findall(r'\\w+', text)))\n",
+        "P/hello.py": "print('hello')\n",
+        "P/build.sh": "#!/bin/bash\nset -e\nnpm test\nlatexmk -pdf main.tex\nbibtex main\n",
+        "P/sub.sh": "#!/bin/bash\nfor f in sections/*.tex; do\n  sed -i 's/a/b/' \"$f\"\ndone\n",
+        "C/config.py": "from pathlib import Path\nPAPER = Path('@/P')\n",
+        "C/export.py": "import pandas as pd\nfrom config import PAPER\ndf.to_latex(PAPER / 'tables' / 't1.tex')\n",
+        "C/loop.py": "for n in names:\n    open(f'@/P/tables/{n}.tex', 'w').write('x')\n",
+        "C/scripts/up.py": "from pathlib import Path\nROOT = Path(__file__).resolve().parents[2]\n"
+                           "(ROOT / 'P' / 'main.tex').write_text('x')\n",
+        "C/train.py": "import torch\ntorch.save({}, 'model.pt')\n",
+        "C/an.do": 'global tab "@/P/tables"\nesttab using "$tab/t1.tex", replace\n', "C/master.do": "do an\n",
+        "C/paths.R": 'paper <- "@/P"\n', "C/an.R": 'source("paths.R")\nstargazer(m, out = file.path(paper, "tables", "t1.tex"))\n',
+        "C/deploy.sh": "#!/bin/bash\npython3 export.py\nrsync -a out/ @/P/tables/\n",
+        "C/gen.sh": "#!/bin/bash\npython3 export.py\n", "C/run.sh": "#!/bin/bash\nnpm test\necho done\n",
+        "C/env.sh": "OUT=@/P/tables\n", "C/out/t1.tex": "new", "C/out/fig.pdf": "x", "C/figs/f.pdf": "x",
+        "C/pkg/__init__.py": "", "C/pkg/mk.py": "open('@/P/tables/t1.tex', 'w')\n", "C/test_x.py": "def test(): pass\n",
+        "C/nb.ipynb": '{"cells": [{"cell_type": "code", "source": ["open(\'@/P/main.tex\', \'w\')\\n"], "outputs": []}]}',
+        "C/bad.ipynb": "{", "C/tool": "\0\1main.tex",
+    }
+    ALL = "all of the project"
+    IN_THE_PROJECT = (
+        ("python3 fix.py", "main.tex"), ("python fix.py --dry", "main.tex"), ("python3 -m fix", "main.tex"),
+        ("uv run fix.py", "main.tex"), ("python3 < fix.py", "main.tex"), ("cat fix.py | python3 -", "main.tex"),
+        ("python3 -c 'import fix'", "main.tex"), ("./sub.sh", "sections/intro.tex"), ("bash -e sub.sh", "sections/intro.tex"),
+        ("cat sub.sh | bash", "sections/intro.tex"), ("source sub.sh", "sections/intro.tex"),
+        ("make", "tables/t1.tex"), ("make pdf", "tables/t1.tex"), ("make -j 4 deep", "tables/t1.tex"),
+        ("make style", "sections/intro.tex"), ("git pull", ALL), ("git stash pop", ALL), ("git checkout .", ALL),
+        ("git reset --hard HEAD~1", ALL), ("sed -i 's/a/b/g' *", "main.tex|refs.bib"),
+        ("perl -pi -e 's/a/b/' sections/*", "sections/intro.tex"), ("grep -rl foo . | xargs sed -i s/foo/bar/", ALL),
+        ("find . -type f -exec sed -i s/a/b/ {} +", ALL), ("cp -r ../C/out/ tables/", "tables/t1.tex|tables/out/t1.tex"),
+        ("cp -r ../C/out/* tables/", "tables/t1.tex"), ("rsync -a ../C/out/ tables/", "tables/t1.tex|tables/out/t1.tex"),
+        ("python3 x.py; cp -r ../C/out/ tables/", ALL), ("rsync -a --delete ../C/out/ tables/", ALL),
+        ("cp -r a ../C/out; cp -r ../C/out/ tables/", ALL), ("rm -rf tables", "tables/t1.tex"), ("mv tables old", ALL),
+        ("unzip new.zip", ALL), ("tar xzf new.tgz", ALL))
+    NEXT_TO_IT = (
+        ("python3 export.py", "tables/t1.tex"), ("python3 loop.py", ALL), ("python3 scripts/up.py", "main.tex"),
+        ("stata -b do an.do", ALL), ("stata-mp -b do an", ALL), ("stata-se -e do master.do", ALL), ("Rscript an.R", "tables/t1.tex"),
+        ("bash deploy.sh", ALL), ("./gen.sh", "tables/t1.tex"), ("python3 -m pkg.mk", "tables/t1.tex"),
+        ("source env.sh; cp out/* $OUT/", "tables/t1.tex"),
+        ("jupyter nbconvert --execute nb.ipynb", "main.tex"), ("cp -r out/. @/P/tables", "tables/t1.tex|tables/out/t1.tex"),
+        ("git -C @/P pull", ALL), ("cd @/P && git pull", ALL), ("tar xf a.tar -C @/P", ALL), ("make -C @/P", "tables/t1.tex"),
+        ("for s in train export; do python3 $s.py; done", "tables/t1.tex"),
+        ("PYTHONPATH=. nohup python3 export.py > log.txt 2>&1 &", "tables/t1.tex"))
+    CHECKS = ("python3 words.py", "./build.sh", "bash build.sh", "make main.pdf")
+    HARMLESS = (
+        ("P", "python3 hello.py"), ("P", "make clean"), ("P", "make -n"), ("P", "make nothing"), ("P", "bash -n sub.sh"),
+        ("P", "git status"), ("P", "git add -A && git commit -m x && git push"), ("P", "git checkout -b new"),
+        ("P", "git checkout -- notes.md"), ("P", "git log | head"), ("P", "sed -i s/a/b/ notes.md"), ("P", "find . -name '*.aux' -delete"),
+        ("P", "find . -name '*.md' -exec sed -i s/a/b/ {} +"), ("P", "find build -type f -exec sed -i s/a/b/ {} +"),
+        ("P", "cp ../C/figs/f.pdf figures/"), ("P", "cp -r ../C/figs figures/"),
+        ("P", "rm -rf build"), ("P", "tar czf x.tgz ."), ("P", "npm test"), ("P", "echo hi > notes.md"), ("P", "python3 -c 'print(1)'"),
+        ("P", "ls *.aux | xargs rm"), ("P", 'cat notes.md >> "$LOG"'), ("P", "touch notes.md"), ("P", "which latexmk"),
+        ("C", "python3 train.py"), ("C", "./run.sh"), ("C", "bash run.sh && echo ok"), ("C", "pytest test_x.py"), ("C", "git pull"),
+        ("C", "npm run build"), ("C", "black export.py"), ("C", "uv run ruff check export.py"), ("C", "python3 -m py_compile export.py"),
+        ("C", "git add export.py && git commit -m x"), ("C", "chmod +x export.py"), ("C", "wc -l export.py"),
+        ("C", "python3 gone.py"), ("C", "jupyter nbconvert --execute bad.ipynb"), ("C", "./tool"),
+        ("C", "cp figs/f.pdf @/P/figures/"), ("C", "cd @/P && git status"), ("C", "cd @/P && make clean"))
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.base = pathlib.Path(os.path.realpath(tmp.name))
+        for name, text in cls.FILES.items():
+            path = cls.base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text.replace("@", cls.base.as_posix()) if name[0] == "C" else text, encoding="utf-8")
+            path.chmod(0o755)
+        for folder in "PC":
+            (cls.base / folder / ".git").mkdir()
+
+    def look(self, folder, command):
+        """(kind, what it may write in the project)"""
+        plan = cli._hook_plan({"tool_name": "Bash", "cwd": str(self.base / folder),
+                               "tool_input": {"command": command.replace("@", self.base.as_posix())}})
+        paper = self.base / "P"
+        names = {cli._real_path(p) for p in (plan.paths if plan.whole and plan.anywhere else plan.written)}
+        if plan.kind == "write" and plan.whole and (plan.here and plan.cwd == paper or any(
+                w and paper in (p, *p.parents) for p, w in plan.folders)):
+            return "write", self.ALL
+        inside = {p.relative_to(paper).as_posix() for p in names if paper in p.parents}
+        return plan.kind, inside if plan.kind == "write" else set()
+
+    def test_what_it_changes_is_guarded(self):
+        for folder, commands in (("P", self.IN_THE_PROJECT), ("C", self.NEXT_TO_IT)):
+            for command, names in commands:
+                with self.subTest(folder=folder, command=command):
+                    self.assertEqual(self.look(folder, command), (
+                        "write", names if names == self.ALL else set(names.split("|"))))
+
+    def test_what_only_looks_or_compiles_is_a_check(self):
+        for command in self.CHECKS:
+            with self.subTest(command=command):
+                self.assertEqual(self.look("P", command), ("read", set()))
+
+    def test_everyday_commands_are_left_alone(self):
+        for folder, command in self.HARMLESS:
+            with self.subTest(folder=folder, command=command):
+                plan = cli._hook_plan({"tool_name": "Bash", "cwd": str(self.base / folder),
+                                       "tool_input": {"command": command.replace("@", self.base.as_posix())}})
+                if folder == "P" or "@" in command:
+                    self.assertIsNone(plan.kind)
+                else:   # a script that touches the project, or nothing there
+                    self.assertFalse([p for p in plan.paths if self.base / "P" in cli._real_path(p).parents])
+
+    def test_a_script_that_is_too_big_or_no_file(self):
+        big, pipe = self.base / "P/big.py", self.base / "P/pipe.py"
+        big.write_text("open('main.tex', 'w')\n" + "#" * 400_000, encoding="utf-8")
+        self.addCleanup(big.unlink)
+        self.assertEqual(self.look("P", "python3 big.py"), (None, set()))
+        if hasattr(os, "mkfifo"):   # reading it would wait for ever
+            os.mkfifo(pipe)
+            self.addCleanup(pipe.unlink)
+            self.assertEqual(self.look("P", "python3 pipe.py"), (None, set()))
+
+    def test_scripts_that_start_each_other(self):
+        for name, text in (("a.sh", "bash b.sh\n"), ("b.sh", "bash a.sh\nsed -i s/a/b/ main.tex\n"),
+                           ("one.py", "import two\n"), ("two.py", "import one\nopen('main.tex', 'w')\n"),
+                           ("loop.mk", "a: b\n\tcp x main.tex\nb: a\n\tmake -f loop.mk\n")):
+            (self.base / "P" / name).write_text(text, encoding="utf-8")
+            self.addCleanup((self.base / "P" / name).unlink)
+        for command in ("bash a.sh", "python3 one.py", "make -f loop.mk"):
+            with self.subTest(command=command):
+                kind, names = self.look("P", command)
+                self.assertEqual(kind, "write")
+                self.assertTrue(names == self.ALL or "main.tex" in names)
 
 
 class DeleteExemptionTests(PlanCase):
