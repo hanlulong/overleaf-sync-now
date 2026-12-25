@@ -398,21 +398,27 @@ def _unlock_fd(f):
         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
-def _read_json_map(path):
-    """_load_json_map, but OSError when the file is there and cannot be read."""
+def _read_bytes(path):
+    """The content of a file that other programs use, too. On Windows it cannot be
+    opened for a moment while another process (this tool, Dropbox) replaces it or
+    a virus scanner looks at it."""
     for attempt in range(10):
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except FileNotFoundError:
-            return {}
+            with open(path, "rb") as f:
+                return f.read()
         except PermissionError:
-            # On Windows a file cannot be opened for a moment while another
-            # process replaces it or a virus scanner looks at it.
             if os.name != "nt" or attempt == 9:
                 raise
             time.sleep(0.02)
+
+
+def _read_json_map(path):
+    """_load_json_map, but OSError when the file is there and cannot be read."""
+    try:
+        data = json.loads(_read_bytes(path).decode("utf-8"))
+    except FileNotFoundError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _load_json_map(path):
@@ -1618,7 +1624,7 @@ def _saved_elsewhere(updates, own_ids, folder, base, gone, compared):
         if from_v < version and (to_v <= version or _edited_paths(update) != {rel} or update.get("project_ops")):
             return False
         # The time as well: an edit that was undone here has the old text again.
-        return _file_stamp(path) == [mtime_ns, size] and _digest(rel, path.read_bytes()) == digest
+        return _file_stamp(path) == [mtime_ns, size] and _digest(rel, _read_bytes(path)) == digest
     for u in updates:
         start, end = _update_times(u)
         if end is None or not _is_own_save(u, own_ids):
@@ -1904,7 +1910,7 @@ def _find_overwritten(project_id, key, folder, updates, own_ids, ops, cached, wa
                 # holds exactly what was saved here before the web edit.
                 try:
                     proven = (web_time is not None and local.stat().st_mtime < web_time
-                              and _digest(rel, local.read_bytes()) == _digest(rel, now_bytes))
+                              and _digest(rel, _read_bytes(local)) == _digest(rel, now_bytes))
                 except OSError:
                     proven = False
                 if proven:
@@ -1925,7 +1931,7 @@ def _find_overwritten(project_id, key, folder, updates, own_ids, ops, cached, wa
             if not (lost or back or moved):
                 continue
             try:
-                local_text = local.read_bytes().decode("utf-8", "replace")
+                local_text = _read_bytes(local).decode("utf-8", "replace")
                 if not any(_undone(texts[0], texts[1], local_text)):
                     # Still here, or put back; Dropbox will upload it. Unless the
                     # next pull replaces this copy: then it has to be looked at again.
@@ -2006,7 +2012,7 @@ def _record_web_file_ops(project_id, folder, present, removed, ops, *, key):
     fresh = {path: new for path, new in entry.items() if before.get(path, "\0") != new}
     for path in fresh:
         try:
-            _save_aside("backups", project_id, _stamp(), path, (folder / path).read_bytes())
+            _save_aside("backups", project_id, _stamp(), path, _read_bytes(folder / path))
         except OSError:
             pass
     if fresh:
@@ -2157,7 +2163,7 @@ def _note_own_saves(key, folder, updates, own_ids):
             target = pathlib.Path(folder) / rel
             stamp = _file_stamp(target)
             try:
-                digest = _digest(rel, target.read_bytes())
+                digest = _digest(rel, _read_bytes(target))
             except OSError:
                 continue
             if stamp is None:
@@ -3034,7 +3040,7 @@ def _extract_files(zip_bytes, folder, paths, protect_recent_seconds=PROTECT_RECE
             old_content = None
             if before is not None:
                 try:
-                    old_content = target.read_bytes()
+                    old_content = _read_bytes(target)
                 except OSError as e:
                     # Can't back it up, so don't overwrite it.
                     fail(rel, f"can't be read here ({e.strerror or e}), so it can't be backed up and "
@@ -4695,7 +4701,7 @@ def cmd_diff(args):
             both = {r for r in web if (linked / r).is_file()}
             differ = []
             for rel in sorted(both):  # unpacked one by one: together they can fill the memory
-                theirs, ours = z.read(web[rel]), (linked / rel).read_bytes()
+                theirs, ours = z.read(web[rel]), _read_bytes(linked / rel)
                 if _digest(rel, ours) != _digest(rel, theirs):
                     differ.append(rel)
                     if _is_latex_path(rel):

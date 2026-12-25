@@ -284,6 +284,17 @@ class LockedStateFile(Env):
         with mock.patch.object(cli, "os", types.SimpleNamespace(**{**vars(os), "name": "nt"})):
             self.assertEqual(cli._load_json_map(path), {PID: {"main.tex": "copy"}})
 
+    def test_a_project_file_too(self):
+        folder, report, read = self.project(), {}, cli._read_bytes
+
+        def on_windows(path):
+            with mock.patch.object(cli, "os", types.SimpleNamespace(**{**vars(os), "name": "nt"})):
+                return read(path)
+        self.fail_to_open("main.tex", PermissionError(13, "used by another process"), 3)
+        with mock.patch.object(cli, "_read_bytes", on_windows):
+            cli._extract_files(zip_of({"main.tex": "WEB"}), folder, None, project_id=PID, report=report)
+        self.assertEqual((report["written"], report["failed"]), (["main.tex"], {}))
+
     def test_an_update_does_not_replace_what_it_could_not_read(self):
         cli._update_pending_conflicts(PID, add={"main.tex": "copy"})
         self.fail_to_open("conflicts-pending.json", OSError(5, "Input/output error"), 1)
