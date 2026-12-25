@@ -1746,6 +1746,174 @@ class OverwrittenWebEditTests(SimTest):
         self.assertIn("The web version is in the project's History", text)
         self.assertIn("WEB", self.read("b.tex"))
 
+    WEB = "First sentence. Second sentence. A web sentence.\n"
+    MINE = "First sentence. Second sentence. An agent sentence!\n"
+
+    def upload_during_the_download(self, before):
+        """The save of main.tex reaches Overleaf just `before` it makes the zip,
+        or just after that. In both cases after it sent the history."""
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.save("main.tex", self.MINE)
+        self.later(10)
+
+        def download(pid):
+            if before:
+                self.dropbox("main.tex")
+            data = self.ol.zip()
+            self.dropbox("main.tex")
+            return data
+        self.patch("download_zip", download)
+
+    def later_checks(self, *files):
+        """What the next calls are told, some minutes apart."""
+        said = ""
+        for rel in files * 2:
+            self.later(120)
+            said += self.hook("Read", rel)[1]
+        return said
+
+    def test_a_save_that_arrives_between_the_history_and_the_download(self):
+        self.upload_during_the_download(before=True)
+        said = self.hook("Edit", "main.tex")[1]
+        self.assertEqual(self.ol.downloads, 2)      # the first sync, and this one
+        self.assertEqual((said + self.later_checks("main.tex")).count('"A web sentence."'), 1)
+        self.assertEqual(self.aside("conflicts"), [self.WEB])
+
+    def test_a_save_that_arrives_right_after_the_download(self):
+        # b.tex is equal, so the history is read once more, and lists that save.
+        # The download was made before it and says nothing about it.
+        self.ol.web_append("b.tex", "WEB")
+        self.append("b.tex", "WEB")
+        self.upload_during_the_download(before=False)
+        code, said = self.hook("Edit", "main.tex")
+        self.assertEqual((code, self.ol.downloads), (2, 2))
+        self.assertNotIn("undone", said)
+        said = self.later_checks("main.tex")
+        self.assertEqual(said.count('"A web sentence."'), 1)
+
+    def test_no_answer_to_the_second_question(self):
+        self.upload_during_the_download(before=True)
+        answers = [self.ol.updates()]
+
+        def updates(pid):
+            if not answers:
+                raise cli.RateLimited(60)
+            return answers.pop()
+        self.patch("fetch_updates", updates)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.assertEqual((answers, self.version()), ([], self.ol.version - 1))
+
+    def test_a_replaced_save_that_arrives_late_is_not_pulled(self):
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.save("main.tex", self.MINE)
+        self.later(40)
+        self.assertIn("changed on both sides", self.hook("Read", "main.tex")[1])
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(5)
+        self.ol.upload("main.tex", self.MINE)       # only now
+        self.later(5)
+        self.hook("Read", "b.tex")
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.dropbox("main.tex")                    # the pulled copy
+        self.assertEqual(self.later_checks("main.tex", "b.tex"), "")
+        self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (self.WEB, self.WEB))
+
+    def test_a_pulled_copy_that_arrives_late_does_not_undo_newer_web_edits(self):
+        self.later(100)
+        self.ol.web("main.tex", self.WEB)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # pulled; Dropbox sends that copy
+        self.later(5)
+        more = self.WEB + "Typed after the pull.\n"
+        self.ol.web("main.tex", more)
+        self.later(40)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.read("main.tex"), more)
+        self.later(5)
+        self.ol.upload("main.tex", self.WEB)
+        self.later(40)
+        said = self.hook("Read", "main.tex")[1]
+        self.assertTrue(self.read("main.tex") == more or '"Typed after the pull."' in said, said)
+
+    def test_a_save_from_our_other_computer_after_such_a_pull_is_pulled(self):
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.save("main.tex", self.MINE)
+        self.later(40)
+        self.hook("Read", "main.tex")
+        self.later(400)
+        self.ol.upload("main.tex", self.WEB + "From the laptop.\n")
+        self.later(400)
+        self.hook("Read", "main.tex")
+        self.assertIn("From the laptop.", self.read("main.tex"))
+
+    def test_what_was_taken_out_on_purpose_after_a_pull_is_no_loss(self):
+        self.later(100)
+        self.ol.web("main.tex", self.WEB)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # pulled
+        self.hook("Read", "main.tex")
+        for text in ("First sentence. Second sentence.\n", "First sentence. Reworded by the agent.\n"):
+            self.later(5)
+            self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.save("main.tex", text)
+            self.later(20)
+            self.dropbox("main.tex")
+            self.later(40)
+            self.assertNotIn("undone", self.hook("Read", "main.tex")[1])
+            self.assertEqual(self.read("main.tex"), text)
+
+    def test_few_questions_about_late_saves(self):
+        names = [f"s{i:02}.tex" for i in range(15)]
+        for name in names:
+            self.ol.web(name, "Text.\n")
+        self.later(3600)
+        self.sync()
+        asked = []
+        self.patch("fetch_doc_versions", lambda pid, *a: asked.append(a) or self.ol.doc_versions(*a))
+
+        def round_trip(names, ago):
+            """All saved here, `ago` seconds later changed on the web, pulled and changed here."""
+            for name in names:
+                self.append(name, "Local.")
+                self.dropbox(name)
+            self.later(ago)
+            for name in names:
+                self.ol.web_append(name, "Web.")
+            self.later(100)
+            self.sync()
+            for name in names:
+                self.append(name, "Agent.")
+            self.later(20)
+            for name in names:
+                self.dropbox(name)
+            self.later(60)
+            asked.clear()
+            self.assertEqual(self.hook("Read", "main.tex")[0], 0)
+            return len(asked)
+        self.assertEqual(round_trip(names[:10], 3600), 0)   # these arrived long ago
+        self.assertEqual(round_trip(names, 5), cli.HISTORY_MAX_QUESTIONS)
+
+    def test_a_loss_before_the_history_page_begins(self):
+        self.race(self.WEB, self.MINE)
+        for i in range(30):
+            self.later(400)
+            self.ol.web_append(("b.tex", "main.tex")[i % 2], f"Line {i}.")
+        self.assertGreater(self.ol.updates()["updates"][-1]["fromV"], self.version())
+        self.later(3600)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+
+    def test_the_longer_page_does_not_change_what_is_pulled(self):
+        self.ol.web("main.tex", self.WEB)
+        for i in range(30):
+            self.later(400)
+            self.ol.web_append("b.tex", f"Line {i}.")
+        self.save("main.tex", self.MINE)    # newer than all of them
+        self.later(3600)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)
+        self.assertEqual(self.read("main.tex"), self.MINE)
+        self.assertEqual(self.aside("conflicts"), [self.WEB])
+
     def damaged_download(self, text):
         """Overleaf's zip with one wrong bit in the file that holds `text`."""
         def download(pid):
@@ -3616,7 +3784,7 @@ class DamagedStateTests(SimTest):
         self.later(100)
         self.hook("Read", "main.tex")
         saved = {p: p.read_text() for p in self.data.glob("*.json")}
-        self.assertIn(self.data / "extracted.json", saved)
+        self.assertLessEqual({self.data / "extracted.json", self.data / "late.json"}, set(saved))
         for path, text in saved.items():
             for bad, inner in itertools.product((None, 3, "x", [[]], {"a": None}), (False, True)):
                 with self.subTest(file=path.name, bad=bad, inner=inner):

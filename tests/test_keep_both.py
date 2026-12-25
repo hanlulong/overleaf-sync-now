@@ -91,7 +91,7 @@ class _Env(unittest.TestCase):
         self._tmp.cleanup()
 
     def updates(self, updates):
-        cli.fetch_updates = lambda pid: {"updates": updates}
+        cli.fetch_updates = lambda pid, query="": {"updates": updates}
 
     def local(self, rel, text, minutes_ago):
         p = self.folder / rel

@@ -16,6 +16,14 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   for scripts that rewrite the files a document includes with `\input`, for
   JavaScript names such as `` `sections/${n}.tex` ``, and for a file name given as
   an argument when the script itself adds the folder.
+- **Some web edits were lost without a report.** Overleaf replaces a file with what
+  Dropbox uploads, so a web edit made while the agent works can still be lost; the
+  tool reports that at a later check ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)).
+  In three cases it said nothing: when the agent's save reached Overleaf while the
+  tool was downloading the project; when a pull had replaced a local save that
+  Dropbox then still uploaded, which was pulled again as if it came from another
+  computer; and when more than about 25 newer entries were in the history by the
+  time of the next check. This costs one more short request after some pulls.
 
 ### Changed
 

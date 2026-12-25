@@ -1154,12 +1154,12 @@ def _raise_for_status(r, project_id, what):
         raise RuntimeError(f"{what} returned HTTP {r.status_code}")
 
 
-def fetch_updates(project_id):
+def fetch_updates(project_id, query=""):
     """GET /project/<id>/updates. Returns the parsed JSON history."""
     import requests
     s = get_session()
     try:
-        r = s.get(f"{BASE}/project/{project_id}/updates", timeout=_time_left(15) or 0.1)
+        r = s.get(f"{BASE}/project/{project_id}/updates{query}", timeout=_time_left(15) or 0.1)
     except requests.exceptions.RequestException as e:
         raise _wrap_network_error(e, "on /updates") from e
     _raise_for_status(r, project_id, "/updates")
@@ -1171,6 +1171,21 @@ def fetch_updates(project_id):
         raise RuntimeError("/updates returned something other than a JSON object")
     _mark_session_validated(s)
     return data
+
+
+def fetch_longer_history(project_id):
+    """fetch_updates with a longer page, for a project that was not synced for a
+    while. Without `min_count`, Overleaf stops soon after 25 entries."""
+    return fetch_updates(project_id, "?min_count=200")
+
+
+def _second_look(fetch, project_id):
+    """The entries of the history as they are now, or None without an answer."""
+    try:
+        updates = fetch(project_id).get("updates")
+    except (RuntimeError, OSError):
+        return None
+    return [u for u in updates if isinstance(u, dict)] if isinstance(updates, list) else None
 
 
 class DownloadTooSlow(NetworkUnavailable):
@@ -1829,6 +1844,48 @@ def _told(report):
         _update_json_map(_overwritten_file(), change)
 
 
+def _late_file():
+    """{key: {path: [version, time, digests]}}: local texts that a pull replaced,
+    but that Dropbox may still bring to Overleaf, and the version synced before."""
+    return pathlib.Path(CACHE_DIR) / "late.json"
+
+
+def _late_texts(key):
+    entry = _load_json_map(_late_file()).get(key)
+    return {p: e for p, e in entry.items() if isinstance(e, list) and len(e) == 3 and isinstance(e[0], int)
+            and _fresh(e[1], DROPBOX_DELIVERY_SECONDS) and isinstance(e[2], list)} if isinstance(entry, dict) else {}
+
+
+def _note_late_text(key, rel, content, version):
+    """A text that a pull replaces can still be on its way to Overleaf. When it
+    arrives there, it undoes the web edit that was pulled over it."""
+    def change(d):
+        entry = _late_texts(key)
+        first, _, texts = entry.get(rel, (version, 0, []))
+        d[key] = {**entry, rel: [first, time.time(), [*texts, _digest(rel, _as_overleaf_reads(content))][-20:]]}
+    _update_json_map(_late_file(), change)
+
+
+def _late_arrivals(project_id, key, folder, new, own_ids):
+    """{path: version from which its web edits are at risk again}: files whose
+    newest save of ours is a text that a pull has replaced here since."""
+    out, questions = {}, HISTORY_MAX_QUESTIONS
+    for rel, (version, _, texts) in _late_texts(key).items():
+        u = next((u for u in new if _is_own_save(u, own_ids) and rel in _edited_paths(u)), None)
+        try:
+            here = _digest(rel, _as_overleaf_reads(_read_bytes(pathlib.Path(folder) / rel)))
+        except OSError:
+            continue
+        # The same text here: somebody has put it back on purpose.
+        if u is None or here in texts or not questions:
+            continue
+        got = fetch_doc_versions(project_id, rel, u.get("fromV"), u.get("toV"))
+        questions = questions - 1 if got else 0  # no answer: don't wait for more
+        if got and _digest(rel, got[1].encode("utf-8", "replace")) in texts:
+            out[rel] = version
+    return out
+
+
 def _maybe_overwritten(key, updates, own_ids, cached, waiting, savers):
     """[(path, from_version, to_version, web_end_time, saved_version, added,
     last_from_version)], the newest first: what _dropbox_after_web finds and was
@@ -1859,14 +1916,14 @@ def _maybe_overwritten(key, updates, own_ids, cached, waiting, savers):
 
 
 def _find_overwritten(project_id, key, folder, updates, own_ids, ops, cached, waiting, zip_bytes, report, savers,
-                      unsettled=()):
+                      unsettled=(), version=0):
     """Add report["overwritten"] = {path: [{"copy", "lost", "back", "moved", "gone"}]}
     for web edits that a Dropbox save undid, the newest first. `copy` holds the
     web text; it is None when it could not be saved. Without "lost", "back" and
     "moved" (see _undone), Overleaf's history could not be read and only the times
     say so. `gone`: the file was not saved, but deleted or renamed. `unsettled`:
     files that this refresh left as they are here, although Overleaf's version is
-    newer."""
+    newer. `version` is Overleaf's version that the zip has at least."""
     found = _maybe_overwritten(key, updates, own_ids, cached, waiting, savers)
     if not found:
         return
@@ -1929,6 +1986,8 @@ def _find_overwritten(project_id, key, folder, updates, own_ids, ops, cached, wa
                     lost, back = [s for s in lost if s in then[0]], [s for s in back if s in then[1]]
                     moved = moved if any(then) else []
             if not (lost or back or moved):
+                if saved_v is not None and saved_v > version:
+                    done.pop(rel)  # that save may be newer than the zip: looked at again next time
                 continue
             try:
                 local_text = _read_bytes(local).decode("utf-8", "replace")
@@ -2500,10 +2559,13 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
     since = dict(waiting)
     waiting = {_current_name(p, ops): v for p, v in waiting.items()}
     since.update(waiting)  # the history has the edits before a rename under the old name
+    late = {} if bootstrap else _late_arrivals(project_id, key, folder, new, own_ids)
+    since.update({p: min(v, since.get(p, v)) for p, v in late.items()})
     known = {_current_name(p, ops) for u in web for p in _edited_paths(u)} | web_present | set(waiting)
     known -= gone_any
     elsewhere = set() if force or bootstrap else _saved_elsewhere(
         new, own_ids, folder, base, gone_any, _compared_files(key))
+    elsewhere -= set(late)  # not from another computer: the text here is the newer one
     # Looked at again by the next refresh: until then the version is not advanced.
     put_here = {p for p in elsewhere - known
                 if all_covered and _put_here_just_now(pathlib.Path(folder) / p)}
@@ -2581,19 +2643,26 @@ def refresh_project(project_id, folder, *, force=False, report=None, only=None, 
     # --force implies "user explicitly asked to overwrite" — disable the
     # recent-mtime guard. Otherwise protect files the user just saved from
     # being clobbered before their save has propagated Dropbox -> Overleaf.
+    checked_until = of_05 if bootstrap else cached_toV
     n_written, n_unchanged, n_protected = _extract_files(
         zip_bytes, folder, need_paths, protect_recent_seconds=0 if force else PROTECT_RECENT_SECONDS,
         project_id=project_id, key=key, change_times=keep_newer, report=report,
         force=force,
         spans=_edit_spans(updates, own_ids, cached_toV, _load_json_map(_probed_file()).get(key), waiting,
                           {} if bootstrap else _known_versions(key), {} if bootstrap else _seen_versions(key)),
-        version=latest_toV,
+        version=latest_toV, synced=checked_until,
     )
-    checked_until = of_05 if bootstrap else cached_toV
     if checked_until is not None:
+        page = None
+        if all(isinstance(u.get("fromV"), int) and u["fromV"] > checked_until for u in updates):
+            page = _second_look(fetch_longer_history, project_id)
+        elif n_unchanged or report.get("replaced") or report.get("unsure"):
+            # A save made here may have arrived there just before the download.
+            page = _second_look(fetch_updates, project_id)
         # After the pull: it may have replaced the one local copy of such an edit.
-        _find_overwritten(project_id, key, folder, updates, own_ids, ops, checked_until, since, zip_bytes, report,
-                          savers, unsettled={*left, *(report.get("protected") or ()), *(report.get("failed") or ())})
+        _find_overwritten(project_id, key, folder, page or updates, own_ids, ops, checked_until, since, zip_bytes,
+                          report, savers, version=latest_toV,
+                          unsettled={*left, *(report.get("protected") or ()), *(report.get("failed") or ())})
     _learn_dropbox_ids(new, updates, own_ids, report)
     in_zip = report.pop("in_zip")
     _record_web_file_ops(project_id, folder, on_overleaf | in_zip,
@@ -2675,7 +2744,7 @@ def _take_files(project_id, key, folder, only, report, version):
     only = {_name_on_overleaf(rel, names, pathlib.Path(folder)) for rel in only}
     n_written, n_unchanged, _ = _extract_files(
         zip_bytes, folder, only, protect_recent_seconds=0,
-        project_id=project_id, key=key, report=report, force=True, version=version)
+        project_id=project_id, key=key, report=report, force=True, version=version, synced=_load_versions().get(key))
     absent = only - report.pop("in_zip")
     if absent:
         raise RuntimeError(f"Overleaf's copy of the project has no {_names(absent)}; nothing was changed for it.")
@@ -2920,7 +2989,7 @@ def _case_insensitive(folder):
 
 def _extract_files(zip_bytes, folder, paths, protect_recent_seconds=PROTECT_RECENT_SECONDS, *,
                    project_id, key=None, change_times=None, report=None,
-                   force=False, spans=None, version=0):
+                   force=False, spans=None, version=0, synced=None):
     """Extract files from zip into folder. `paths` is either a set of relative
     pathnames (no leading slash) or None to extract every entry.
 
@@ -2937,7 +3006,7 @@ def _extract_files(zip_bytes, folder, paths, protect_recent_seconds=PROTECT_RECE
     holds local edits Overleaf never received. It is kept, and Overleaf's copy
     goes to <DATA_DIR>/conflicts/<project>/<ts>/. `spans` (see _edit_spans)
     tells whether a file that is replaced held such edits. `version` is
-    Overleaf's version that the zip has at least.
+    Overleaf's version that the zip has at least, `synced` the one before this pull.
 
     One file that cannot be read or written does not stop the others.
 
@@ -3142,6 +3211,9 @@ def _extract_files(zip_bytes, folder, paths, protect_recent_seconds=PROTECT_RECE
                     if unsent == "yes":
                         _update_pending(_replaced_file(), key, add={rel: backup})
                         noted.append(rel)
+                    # A copy that was pulled a moment ago goes to Overleaf, too.
+                    if synced is not None and (unsent != "no" or _fresh(mtime, DROPBOX_DELIVERY_SECONDS)):
+                        _note_late_text(key, rel, old_content, synced)
                     _note_pulled(key, [rel])
                 landed = _write_file(target, new_content, before)
                 if backup:
