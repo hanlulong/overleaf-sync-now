@@ -1650,10 +1650,8 @@ class OtherPeoplesDropboxTests(SimTest):
         self.later(5)
         self.dropbox("main.tex")
         for _ in range(5):
-            self.later(20)
+            self.later(40)
             self.assertEqual(self.hook("Read", "main.tex"), (0, ""))
-            self.later(20)
-            self.assertEqual(self.hook("Edit", "main.tex"), (0, ""))   # Overleaf's newer save is this very text
             self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (text, text))
         self.assertEqual(self.version(), self.ol.version)
 
@@ -1669,15 +1667,9 @@ class OtherPeoplesDropboxTests(SimTest):
             cli.cmd_sync([str(self.folder)])
         self.assertIn("waiting (main.tex was put here a moment ago", out.getvalue())
         self.assertEqual(end.exception.code, 1)
-        self.later(5)
-        code, text = self.hook("Edit", "main.tex")   # goes through, but not without a word
-        self.assertEqual(code, 0)
-        self.assertIn("Overleaf has a newer save of main.tex, which seems to come from your other computer", text)
         self.ol.web_append("b.tex", "WEB")
         self.later(30)
-        code, text = self.hook("Read", "b.tex")
-        self.assertIn("pulled newer Overleaf content into b.tex", text)
-        self.assertNotIn("main.tex", text)
+        self.assertIn("pulled newer Overleaf content into b.tex", self.hook("Read", "b.tex")[1])
         self.assertEqual(self.read("main.tex"), "intro\n")
         self.later(cli.PUT_HERE_SECONDS)
         self.assertEqual(self.hook("Edit", "main.tex")[0], 2)

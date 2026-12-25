@@ -15,15 +15,14 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   (`open("tables/" + name, "w")`), for `cp -R` and `rsync` started from a script,
   for scripts that rewrite the files a document includes with `\input`, for
   JavaScript names such as `` `sections/${n}.tex` ``, and for a file name given as
-  an argument when the script itself adds the folder. A harmless script that only
-  mentions such a folder can be blocked once, until the agent has read the files.
+  an argument when the script itself adds the folder.
 
-### Fixed: other
+### Changed
 
-- **The hook says so when a newer save from your other computer is known but not
-  here yet.** If the local file had been moved or had got another attribute in the
-  last two minutes, an edit went through without a word. The file is still pulled
-  after these two minutes, as before.
+- A harmless script that only mentions a folder with LaTeX files can be blocked
+  after a co-author's edit in that folder, until the agent has read the files. If a
+  file in it was deleted or renamed on Overleaf, it is blocked until the old local
+  copy is gone.
 
 ## 0.6.0 — 2026-12-25
 

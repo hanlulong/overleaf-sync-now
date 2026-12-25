@@ -919,6 +919,16 @@ class CommandTableTests(PlanCase):
             with self.subTest(command=command):
                 self.assertTrue(self.plan(command).whole)
 
+    def test_a_file_copied_by_name_is_named_even_if_the_script_may_write_others(self):
+        # Files that a call names are also checked for edits that were pulled earlier.
+        for more in ("have = re.findall(r'\\\\input\\{(.*?)\\}', s)", "log(`wrote ${n}.tex`)"):
+            for folder in ("'sections'", "join('@P', 'sections')", "Path('@P') / 'sections'"):
+                with self.subTest(more=more, folder=folder):
+                    plan = self.plan(f"python3 - <<'E'\nshutil.copy('@B/sections/intro.tex', {folder})\n"
+                                     f"s = open('main.tex').read()\n{more}\nopen('main.tex', 'w').write(s)\nE")
+                    self.assertTrue(plan.whole)
+                    self.assertIn(self.paper / "sections/intro.tex", plan.written)
+
     def test_a_folder_in_a_shell_string_does_not_say_where_other_names_are(self):
         # ./intro.tex is not there yet, so the other names may be anything, too.
         plan = self.plan("python3 - <<'E'\nos.system('cp -r @O/. sections/')\nopen('intro.tex', 'w')\n"

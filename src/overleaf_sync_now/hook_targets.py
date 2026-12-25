@@ -1902,8 +1902,8 @@ class _Command:
             return [], False
         included = all(r.search(text) for r in (_CODE_INPUTS_RE, _CODE_FINDS_RE, _CODE_WRITES_RE))
         text, modes = _CODE_MODE_RE.subn(r"\1", _MACRO_RE.sub(" ", text))
-        unclear = modes or included or _CODE_LISTS_RE.search(text) or _CODE_TEMPLATE_RE.search(text)
-        found, known, dirs = {}, not unclear, list(dirs)
+        more = included or _CODE_TEMPLATE_RE.search(text)   # it writes other files, too
+        found, known, dirs = {}, not modes and not _CODE_LISTS_RE.search(text), list(dirs)
         strings = list(dict.fromkeys(m.group(2) for m in itertools.islice(_CODE_FOLDER_RE.finditer(text), 200)))
         copies, asks = _CODE_COPIES_RE.search(text), _CODE_ARGS_RE.search(text)
         given = () if asks else set(map(self.plain_path, dirs))   # folders that it was only started with
@@ -1912,7 +1912,7 @@ class _Command:
         commands = [s for s in strings if _CODE_COMMAND_RE.match(s)]
         for word in (w for command in commands for w in re.split(r"[\s;&|()]+", command)):
             if len(below) > _MAX_MATCHES:
-                known = False
+                more = True
                 break
             below += [_CODE_START_RE.sub("", word)] * (word[:1] not in ("-", ""))
         if copies:   # ROOT + "/tables"
@@ -1986,7 +1986,7 @@ class _Command:
         if known and found:   # a script that names no LaTeX file may write any
             folders = [*into, *(d for d in within if d not in given), *here, *filled]
             known = self.in_folders(folders, copies, landed, found)
-        return list(found), known
+        return list(found), known and not more
 
     def in_folders(self, folders, copies, landed, found):
         """Add to `found` the files that code may write in the folders it names
