@@ -2,6 +2,26 @@
 
 All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://semver.org/).
 
+## Unreleased
+
+### Fixed: text could be lost
+
+- **A script that copies a folder into the project was not recognised** when it
+  also named a `.tex` file, for example `shutil.copytree(new, "tables")` followed
+  by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
+  edit in `tables/` could be overwritten without a warning. The LaTeX files in a
+  folder that a script names are guarded now, unless the script shows which file
+  it writes there. The same goes for file names that it takes from data
+  (`open("tables/" + name, "w")`), for `cp -R` and `rsync` started from a script,
+  for scripts that rewrite the files a document includes with `\input`, and for a
+  file name given as an argument when the script itself adds the folder.
+
+### Fixed: other
+
+- **The hook says so when a newer save from your other computer is known but not
+  here yet.** If the local file had been moved or had got another attribute in the
+  last two minutes, an edit went through without a word. `sync` already said it.
+
 ## 0.6.0 — 2026-12-25
 
 A release about not losing text, on either side. A review found several ways
