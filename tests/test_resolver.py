@@ -15,8 +15,10 @@ import pathlib
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 import zipfile
+from unittest import mock
 
 # Tests run against the in-repo source without installation.
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -439,29 +441,42 @@ class ConcurrencyTests(unittest.TestCase):
         import threading
         import zipfile
 
-        folder = pathlib.Path(self._tmp.name) / "proj"
-        folder.mkdir()
         zb_buf = io.BytesIO()
         with zipfile.ZipFile(zb_buf, "w") as z:
             z.writestr("main.tex", "FROM_ZIP_CONTENT")
         zb = zb_buf.getvalue()
         errors = []
 
-        def worker():
+        def worker(folder, project_id):
+            report = {}
             try:
-                cli._extract_files(zb, folder, paths=None, project_id="a" * 24, protect_recent_seconds=0)
-            except Exception as e:
-                errors.append(e)
+                cli._extract_files(zb, folder, paths=None, project_id=project_id, protect_recent_seconds=0, report=report)
+                errors.extend(report["failed"].values())
+            except Exception:
+                errors.append(traceback.format_exc())
 
-        threads = [threading.Thread(target=worker) for _ in range(10)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual(errors, [], f"extract raised: {errors}")
-        self.assertEqual((folder / "main.tex").read_bytes(), b"FROM_ZIP_CONTENT")
-        leftovers = [p.name for p in folder.iterdir() if ".tmp-" in p.name]
-        self.assertEqual(leftovers, [], f"orphaned tmp files: {leftovers}")
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-6)
+        for n in range(20):
+            folder = pathlib.Path(self._tmp.name) / f"proj{n}"
+            folder.mkdir()
+            threads = [threading.Thread(target=worker, args=(folder, f"{n:024x}")) for _ in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [], "\n".join(map(str, errors)))
+            self.assertEqual((folder / "main.tex").read_bytes(), b"FROM_ZIP_CONTENT")
+            leftovers = [p.name for p in folder.iterdir() if ".tmp-" in p.name]
+            self.assertEqual(leftovers, [], f"orphaned tmp files: {leftovers}")
+
+    def test_another_process_writes_the_state_file_in_between(self):
+        entry = {"main.tex": [1, 2, "d", 3, 0], "b.tex": [1, 2, "d", 3]}
+        for ask, answer in ((cli._inferred_versions, {"main.tex": 3}), (cli._seen_versions, {"main.tex": 0, "b.tex": 3}),
+                            (cli._compared_files, {"b.tex": entry["b.tex"]})):
+            with mock.patch.object(cli, "_load_json_map", side_effect=[{}, {"k": entry}]):
+                self.assertEqual(ask("k"), {})
+                self.assertEqual(ask("k"), answer)
 
     def test_concurrent_state_writes_different_keys_dont_corrupt_file(self):
         # state.json and versions.json are read-modify-write. Two processes

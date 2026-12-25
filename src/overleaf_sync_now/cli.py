@@ -2160,7 +2160,9 @@ def _note_own_saves(key, folder, updates, own_ids):
                 digest = _digest(rel, target.read_bytes())
             except OSError:
                 continue
-            mtime = stamp[0] / 1e9 if stamp else 0
+            if stamp is None:
+                continue  # it came in between
+            mtime = stamp[0] / 1e9
             # Much older than the save: it was made on another computer.
             if digest == base[rel] and rel not in inferred or mtime < start - OWN_SAVE_DELAY_SECONDS:
                 continue
@@ -2194,31 +2196,34 @@ def _known_digests(key):
             if isinstance(e, list) and len(e) > 2} if isinstance(entry, dict) else {}
 
 
+def _versioned_entries(key):
+    """The entries of extracted.json that have a version. Read once per question:
+    another process can change the file at any moment."""
+    entry = _load_json_map(_extracted_file()).get(key) if key else None
+    return {rel: e for rel, e in entry.items()
+            if isinstance(e, list) and len(e) > 3 and isinstance(e[3], int)} if isinstance(entry, dict) else {}
+
+
 def _known_versions(key):
     """{path: version} from extracted.json."""
-    entry = _load_json_map(_extracted_file()).get(key) if key else None
-    return {rel: e[3] for rel, e in entry.items()
-            if isinstance(e, list) and len(e) > 3 and isinstance(e[3], int)} if isinstance(entry, dict) else {}
+    return {rel: e[3] for rel, e in _versioned_entries(key).items()}
 
 
 def _inferred_versions(key):
     """_known_versions of the texts that _note_own_saves recorded."""
-    entry = _load_json_map(_extracted_file()).get(key)
-    return {rel: v for rel, v in _known_versions(key).items() if len(entry[rel]) > 4}
+    return {rel: e[3] for rel, e in _versioned_entries(key).items() if len(e) > 4}
 
 
 def _seen_versions(key):
     """_known_versions, but of the texts that were compared."""
-    entry = _load_json_map(_extracted_file()).get(key)
-    return {rel: v if len(entry[rel]) == 4 else entry[rel][4] if isinstance(entry[rel][4], int) else 0
-            for rel, v in _known_versions(key).items()}
+    return {rel: e[3] if len(e) == 4 else e[4] if isinstance(e[4], int) else 0
+            for rel, e in _versioned_entries(key).items()}
 
 
 def _compared_files(key):
     """{path: [mtime_ns, size, digest, version]} without those that
     _note_own_saves recorded."""
-    entry = _load_json_map(_extracted_file()).get(key)
-    return {rel: entry[rel] for rel in _known_versions(key) if len(entry[rel]) == 4}
+    return {rel: e for rel, e in _versioned_entries(key).items() if len(e) == 4}
 
 
 PULLED_UNREAD_SECONDS = 6 * 3600
@@ -2857,9 +2862,11 @@ def _write_file(target, content, stamp):
     # leaves in the Dropbox folder is then ignored by Overleaf.
     hidden = target.with_name(f".{target.name}")
     try:
-        # The next pull of the same file removes it.
+        # A later pull of the same file removes it. A new one may belong to a
+        # pull that is running now, where the disk has no locks.
         for left in target.parent.glob(f"{glob.escape(hidden.name)}.tmp-*-{'[0-9a-f]' * 8}"):
-            left.unlink()
+            if time.time() - left.stat().st_mtime > 600:
+                left.unlink()
     except OSError:
         pass
     tmp = _unique_tmp_path(hidden)

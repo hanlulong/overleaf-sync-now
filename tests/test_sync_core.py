@@ -438,8 +438,15 @@ class InterruptedPullTests(SimTest):
             self.interrupt(KeyboardInterrupt())
         left, = {p.name for p in self.folder.iterdir()} - self.names
         self.assertTrue(left.startswith(".main.tex.tmp-"), left)
-        self.sync()
+        os.utime(self.folder / left, (self.clock.now, self.clock.now))
+        self.sync()   # that pull could still be running
         self.assertIn("WEB", self.read("main.tex"))
+        self.assertIn(left, {p.name for p in self.folder.iterdir()})
+        self.later(700)
+        self.ol.web_append("main.tex", "MORE")
+        self.later(60)
+        self.sync()
+        self.assertIn("MORE", self.read("main.tex"))
         self.assertEqual({p.name for p in self.folder.iterdir()}, self.names)
 
 
@@ -4052,6 +4059,7 @@ class CommandTests(SimTest):
                 self.sync()
                 (self.folder / web).rename(self.folder / here)
                 if not (self.folder / web).exists():
+                    (self.folder / here).rename(self.folder / web)   # for the next case
                     self.skipTest("this disk keeps both names")
                 self.assertEqual(self.run_cmd(cli.cmd_diff, str(self.folder)), (0, "No differences.\n", ""))
                 self.assertEqual(self.run_cmd(cli.cmd_diff, str(self.folder / here))[0], 0)
