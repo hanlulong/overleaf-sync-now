@@ -29,17 +29,19 @@ uv tool install --reinstall --from . overleaf-sync-now
 
 ## Running the unit tests
 
-The unit test suite under `tests/` covers the project resolver, marker handling, atomic-write concurrency, POSIX file perms, the version-match refresh decision, the zip-slip + recent-mtime guards in `_extract_files`, the `cmd_hook` exit-code contract and fail-closed resolution, Bash/PowerShell/apply_patch path extraction, the write guards, `project_ops` handling, install/uninstall against a fake HOME (Claude settings, `~/.agents/skills`, Codex `hooks.json`, `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, symlinked settings, the absolute hook path, the leftover report), `get_session` auth/retry behavior, offline and Codex-sandbox handling (built from real requests/urllib3 exception shapes), backups and keep-both on a first sync, the keychain-free hook path, `login`'s browser choice, `save-cookie` input modes, and the SKILL.md frontmatter and size budget. No external dependencies — just `unittest` (HTTP/cookie paths are monkeypatched):
+The hook's reading of tool calls and shell commands is in `src/overleaf_sync_now/hook_targets.py`, with tables of commands and their expected plan in `tests/test_hook_targets.py`; everything else is in `cli.py`. `tests/overleaf_sim.py` simulates an Overleaf project, its Dropbox folder and a clock, so that a sequence of web edits, local saves and hook calls takes a few lines (see `tests/test_sync_core.py`).
+
+The unit test suite under `tests/` covers the project resolver, marker handling, atomic-write concurrency, POSIX file perms, the version-match refresh decision, the zip-slip + recent-mtime guards in `_extract_files`, the `cmd_hook` exit-code contract and fail-closed resolution, Bash/PowerShell/apply_patch path extraction, the write guards, `project_ops` handling, install/uninstall against a fake HOME (Claude settings, `~/.agents/skills`, Codex `hooks.json`, `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, symlinked settings, the absolute hook path, the leftover report), `get_session` auth/retry behavior, offline and Codex-sandbox handling (built from real requests/urllib3 exception shapes), backups and keep-both on a first sync, the keychain-free hook path, `login`'s browser choice, `save-cookie` input modes, and the SKILL.md frontmatter and size budget. No external dependencies — just `unittest`. HTTP and cookies are replaced, and `tests/_env.py` keeps every test away from your home folder, browsers and keychain:
 
 ```bash
 python -m unittest discover tests
 ```
 
-Tests must pass before opening a PR; CI (`.github/workflows/ci.yml`) runs them across Python 3.10–3.14, on every push and pull request and once a week. Anything touching `_atomic_write_text`, `_extract_files`, the resolver (`_resolve_by_name`, `_autolink_resolve`, `_disambiguate_by_fingerprint`), `refresh_project`, `cmd_hook`, the install/uninstall hook surgery, or the index format should add a test.
+Tests must pass before opening a PR; CI (`.github/workflows/ci.yml`) runs them across Python 3.10–3.15, on every push and pull request and once a week. Anything touching `_atomic_write_text`, `_extract_files`, the resolver (`_resolve_by_name`, `_autolink_resolve`, `_disambiguate_by_fingerprint`), `refresh_project`, `cmd_hook`, the install/uninstall hook surgery, or the index format should add a test.
 
 ## Style
 
-- Python 3.10+ compatible (the floor set by current playwright/patchright). Avoid 3.11+ only syntax/stdlib (`except*`, `tomllib`, `typing.Self`, etc.).
+- Python 3.10+ compatible (the floor set by current patchright). Avoid 3.11+ only syntax/stdlib (`except*`, `tomllib`, `typing.Self`, etc.).
 - Standard library where possible. New runtime deps need a justification in the PR.
 - Errors raised by `refresh_project` / `fetch_updates` / `download_zip` should be one of: `AuthExpired`, `RateLimited`, or a `RuntimeError` with a user-actionable message including the path / URL / next step.
 - Anything written to disk should go through `_atomic_write_text` (writes to `.tmp` + `os.replace`) — particularly `~/.claude/settings.json`.
@@ -55,16 +57,16 @@ Tests must pass before opening a PR; CI (`.github/workflows/ci.yml`) runs them a
 | Background poller | A daemon mode that polls Overleaf periodically and triggers Dropbox sync, for users who want fresh files without an active AI session. |
 | PyPI publishing | Currently install is git-only. PyPI makes `pip install overleaf-sync-now` work for users who don't want `uv`. |
 | Standalone `.exe` build (PyInstaller) | For users who don't want any Python tooling. Multi-platform build complexity. |
-| Multi-account support | Cache currently holds one session. Switching accounts means clearing and re-auth. |
+| Multi-account support | The cache holds one session. Switching accounts means logging in again with `login --force`. |
 | Bash / zsh / PowerShell completion | Subcommand + flag completion. |
 
 ## Pull requests
 
 Small focused PRs are easier to review than large ones. If you're touching the auth chain or the install logic, please:
 
-1. Run `overleaf-sync-now doctor` before and after your change and paste both outputs in the PR.
-2. Bump `__version__` in `src/overleaf_sync_now/__init__.py` — the single source of truth; `pyproject.toml` derives its version from it via `[tool.setuptools.dynamic]`. Also bump `CITATION.cff` (a test pins the two together).
-3. Add a CHANGELOG.md entry under a new version header.
+1. Run `overleaf-sync-now doctor` before and after your change and paste both outputs in the PR. The PR is public: remove local paths, project names and project ids first.
+2. Describe your change in CHANGELOG.md under an `## Unreleased` heading.
+3. Don't bump the version. The maintainer does that at release time, in several places at once (a test checks that they agree).
 
 ## Releasing (maintainers)
 

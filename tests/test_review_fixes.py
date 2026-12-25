@@ -13,7 +13,7 @@ These pin the behaviors changed/added during the review:
   * get_session raising AuthExpired (not a plain RuntimeError) on missing/expired
     cookies so the hook blocks, while a sandbox block stays a plain RuntimeError
     so it passes through. Plus the bounded GET retry adapter being mounted.
-  * find_linked_folder parent-walk, shared-level skip, and Apps/Overleaf
+  * resolve_project parent-walk, shared-level skip, and Apps/Overleaf
     auto-link dispatch.
   * cmd_save_cookie value normalization.
   * the data dir being hardened to 0o700 on POSIX.
@@ -36,6 +36,9 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 import overleaf_sync_now  # noqa: E402
 from overleaf_sync_now import cli  # noqa: E402
@@ -55,7 +58,9 @@ class RefreshDecisionTests(unittest.TestCase):
             "_extract_files": cli._extract_files,
             "_fingerprint_sanity_warn": cli._fingerprint_sanity_warn,
             "VERSIONS_FILE": cli.VERSIONS_FILE,
+            "CACHE_DIR": cli.CACHE_DIR,
         }
+        cli.CACHE_DIR = self.folder / "data"
         cli.VERSIONS_FILE = self.folder / "versions.json"
         cli._fingerprint_sanity_warn = lambda *a, **k: None  # silence stderr noise
         self.dl_calls = []
@@ -69,6 +74,7 @@ class RefreshDecisionTests(unittest.TestCase):
         def fake_extract(zip_bytes, folder, paths, protect_recent_seconds=30, **kw):
             self.extract_calls.append({"paths": paths, "protect": protect_recent_seconds,
                                        "change_times": kw.get("change_times")})
+            kw["report"]["in_zip"] = {"main.tex", "intro.tex", "a.tex", "b.tex", "c.tex", "m.tex"}
             return self.extract_ret
 
         cli.download_zip = fake_download
@@ -83,7 +89,7 @@ class RefreshDecisionTests(unittest.TestCase):
         cli.fetch_updates = lambda pid: {"updates": updates}
 
     def _seed(self, toV):
-        cli._save_versions({self.pid: toV})
+        cli.VERSIONS_FILE.write_text(json.dumps({self.pid: toV}))
 
     def _cached(self):
         return cli._load_versions().get(self.pid)
@@ -222,7 +228,7 @@ class ExtractFilesSafetyTests(unittest.TestCase):
         })
         # Must not raise, must not write outside the folder, must still extract
         # the legitimate sibling.
-        cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=0)
+        cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=0)
         self.assertFalse((self.folder.parent / "escape.tex").exists())
         self.assertFalse((self.folder.parent / "escape2.tex").exists())
         self.assertEqual((self.folder / "main.tex").read_text(), "legit")
@@ -231,7 +237,7 @@ class ExtractFilesSafetyTests(unittest.TestCase):
         # A leading-slash entry is stripped to a relative path and lands INSIDE
         # the folder (not an escape) — verify it stays contained.
         zb = self._zip({"/abs/escape.tex": "x"})
-        cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=0)
+        cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=0)
         self.assertTrue((self.folder / "abs" / "escape.tex").exists())
         self.assertFalse((pathlib.Path("/abs") / "escape.tex").exists())
 
@@ -239,7 +245,7 @@ class ExtractFilesSafetyTests(unittest.TestCase):
         local = self.folder / "main.tex"
         local.write_text("LOCAL")  # mtime ~ now
         zb = self._zip({"main.tex": "FROM_WEB"})
-        w, u, p = cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=30)
+        w, u, p = cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=30)
         self.assertEqual((w, p), (0, 1))
         self.assertEqual(local.read_text(), "LOCAL")  # not clobbered
 
@@ -249,7 +255,7 @@ class ExtractFilesSafetyTests(unittest.TestCase):
         old = time.time() - 120
         os.utime(local, (old, old))
         zb = self._zip({"main.tex": "FROM_WEB"})
-        w, u, p = cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=30)
+        w, u, p = cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=30)
         self.assertEqual((w, p), (1, 0))
         self.assertEqual(local.read_text(), "FROM_WEB")
 
@@ -257,7 +263,7 @@ class ExtractFilesSafetyTests(unittest.TestCase):
         local = self.folder / "main.tex"
         local.write_text("LOCAL")
         zb = self._zip({"main.tex": "FROM_WEB"})
-        w, u, p = cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=0)
+        w, u, p = cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=0)
         self.assertEqual((w, p), (1, 0))
         self.assertEqual(local.read_text(), "FROM_WEB")
 
@@ -265,7 +271,7 @@ class ExtractFilesSafetyTests(unittest.TestCase):
         local = self.folder / "main.tex"
         local.write_text("SAME")
         zb = self._zip({"main.tex": "SAME"})
-        w, u, p = cli._extract_files(zb, self.folder, paths=None, protect_recent_seconds=30)
+        w, u, p = cli._extract_files(zb, self.folder, paths=None, project_id="a" * 24, protect_recent_seconds=30)
         self.assertEqual((w, u, p), (0, 1, 0))
 
 
@@ -283,7 +289,9 @@ class HookExitCodeTests(unittest.TestCase):
             "is_debounced": cli.is_debounced,
             "mark_synced": cli.mark_synced,
             "WEB_REMOVED_FILE": cli.WEB_REMOVED_FILE,
+            "CACHE_DIR": cli.CACHE_DIR,
         }
+        cli.CACHE_DIR = self.folder / "data"
         cli.WEB_REMOVED_FILE = self.folder / "web-removed.json"
         self.link = (self.folder, self.pid)
         self.debounced = False
@@ -298,7 +306,7 @@ class HookExitCodeTests(unittest.TestCase):
 
         cli.resolve_project = fake_resolve
         cli.is_debounced = lambda pid, window=cli.DEBOUNCE_SECONDS: self.debounced
-        cli.mark_synced = lambda pid: self.marked.append(pid)
+        cli.mark_synced = lambda pid, ago=0: self.marked.append(pid)
         cli.refresh_project = lambda pid, folder, **kw: self.refresh_outcome(pid, folder)
         self._stdin = sys.stdin
 
@@ -385,9 +393,9 @@ class HookExitCodeTests(unittest.TestCase):
         self.assertEqual(self.marked, [self.pid])
 
     def test_extension_regex_case_insensitive(self):
-        self.assertTrue(re.search(r"\.(tex|bib|cls|sty|bst)$", "Paper.TEX", re.IGNORECASE))
-        self.assertFalse(re.search(r"\.(tex|bib|cls|sty|bst)$", "a.texx", re.IGNORECASE))
-        self.assertFalse(re.search(r"\.(tex|bib|cls|sty|bst)$", "a.tex.bak", re.IGNORECASE))
+        self.assertTrue(cli._is_latex_path("Paper.TEX"))
+        self.assertFalse(cli._is_latex_path("a.texx"))
+        self.assertFalse(cli._is_latex_path("a.tex.bak"))
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +406,7 @@ class GetSessionAuthTests(unittest.TestCase):
         self._orig = {
             "_load_cache": cli._load_cache,
             "_resolve_cookies": cli._resolve_cookies,
+            "_browser_cookie_candidates": cli._browser_cookie_candidates,
             "_check_cookies": cli._check_cookies,
         }
 
@@ -410,7 +419,7 @@ class GetSessionAuthTests(unittest.TestCase):
         # the hook BLOCKS the edit), not a plain RuntimeError (which the hook's
         # generic handler would pass through, editing a stale copy).
         cli._load_cache = lambda: None
-        cli._resolve_cookies = lambda interactive=False, **kw: None
+        cli._resolve_cookies = lambda: None
         with self.assertRaises(cli.AuthExpired):
             cli.get_session()
 
@@ -423,7 +432,7 @@ class GetSessionAuthTests(unittest.TestCase):
         cli._check_cookies = lambda c, use_cache=True: (
             "unreachable", requests.exceptions.ConnectionError("[Errno 13] Permission denied"))
         called = []
-        cli._resolve_cookies = lambda interactive=False, **kw: called.append(1)
+        cli._browser_cookie_candidates = lambda: called.append(1) or ()
         with self.assertRaises(cli.NetworkUnavailable) as cm:
             cli.get_session()
         self.assertNotIsInstance(cm.exception, cli.AuthExpired)
@@ -444,9 +453,9 @@ class GetSessionAuthTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# find_linked_folder: parent walk, shared-level skip, auto-link dispatch
+# resolve_project: parent walk, shared-level skip, auto-link dispatch
 # ---------------------------------------------------------------------------
-class FindLinkedFolderTests(unittest.TestCase):
+class ResolveProjectWalkTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self._tmp.name)
@@ -460,6 +469,10 @@ class FindLinkedFolderTests(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / cli.PROJECT_MARKER).write_text(json.dumps({"project_id": pid}))
 
+    def resolve(self, path):
+        res = cli.resolve_project(path, verbose=False)
+        return res["folder"], res["project_id"]
+
     def test_parent_walk_finds_marker_above(self):
         proj = self.root / "MyProj"
         self._marker(proj, "c" * 24)
@@ -467,7 +480,7 @@ class FindLinkedFolderTests(unittest.TestCase):
         nested.mkdir(parents=True)
         f = nested / "intro.tex"
         f.write_text("x")
-        linked, pid = cli.find_linked_folder(f, verbose=False)
+        linked, pid = self.resolve(f)
         self.assertEqual(linked.resolve(), proj.resolve())  # .resolve() for /tmp symlink on macOS
         self.assertEqual(pid, "c" * 24)
 
@@ -475,7 +488,7 @@ class FindLinkedFolderTests(unittest.TestCase):
         # A marker at .../Apps/Overleaf/ must NOT shadow every project: the walk
         # must fall through to per-project auto-link.
         shared = self.root / "Apps" / "Overleaf"
-        self._marker(shared, "shadowshadowshadowshadow")
+        self._marker(shared, "f" * 24)
         projfile = shared / "MyProj" / "main.tex"
         projfile.parent.mkdir(parents=True)
         projfile.write_text("x")
@@ -486,7 +499,7 @@ class FindLinkedFolderTests(unittest.TestCase):
             return "sentinelpidsentinelpid00"
 
         cli._autolink_resolve = fake_autolink
-        linked, pid = cli.find_linked_folder(projfile, verbose=False)
+        linked, pid = self.resolve(projfile)
         self.assertEqual(pid, "sentinelpidsentinelpid00")  # NOT the shadow marker
         self.assertEqual(seen["name"], "MyProj")
 
@@ -501,7 +514,7 @@ class FindLinkedFolderTests(unittest.TestCase):
             return "p" * 24
 
         cli._autolink_resolve = fake_autolink
-        linked, pid = cli.find_linked_folder(projfile, verbose=False)
+        linked, pid = self.resolve(projfile)
         self.assertEqual(seen["name"], "Thesis")
         self.assertEqual(pid, "p" * 24)
         self.assertEqual(
@@ -610,21 +623,45 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertEqual(set(links), {v})
         self.assertNotIn("blob/master", skill)
 
+    def test_every_variable_is_documented(self):
+        source = pathlib.Path(cli.__file__).read_text(encoding="utf-8")
+        table = (ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+        names = set(re.findall(r"OVERLEAF_SYNC_[A-Z_]+[A-Z]", source))
+        self.assertIn("OVERLEAF_SYNC_IGNORE", names)
+        self.assertEqual([n for n in sorted(names) if f"| `{n}` |" not in table], [])
+
 
 # ---------------------------------------------------------------------------
 # install/uninstall: ~/.claude/settings.json hook surgery (corruption-critical)
 # ---------------------------------------------------------------------------
 class IsOurHookTests(unittest.TestCase):
     def test_matches_our_forms(self):
-        self.assertTrue(cli._is_our_hook("overleaf-sync-now hook"))
-        self.assertTrue(cli._is_our_hook('"/opt/bin/overleaf-sync-now" hook'))
-        self.assertTrue(cli._is_our_hook("python /x/overleaf_sync.py hook"))  # legacy form
-        self.assertTrue(cli._is_our_hook("overleaf-sync-now hook --quiet"))   # trailing flags
+        self.assertTrue(cli._is_our_hook({"command": "overleaf-sync-now hook"}))
+        self.assertTrue(cli._is_our_hook({"command": '"/opt/bin/overleaf-sync-now" hook'}))
+        self.assertTrue(cli._is_our_hook({"command": "python /x/overleaf_sync.py hook"}))  # legacy form
+        self.assertTrue(cli._is_our_hook({"command": "overleaf-sync-now hook --quiet"}))   # trailing flags
+        for command in (r'& "C:\Users\An Li\.local\bin\overleaf-sync-now.exe" hook',
+                        r"C:\Users\An\.local\bin\overleaf-sync-now.exe hook",
+                        "$HOME/.local/bin/overleaf-sync-now hook", "'/opt/a b/overleaf-sync-now' hook"):
+            self.assertTrue(cli._is_our_hook({"command": command}), command)
+        self.assertTrue(cli._is_our_hook({"command": "python3", "args": ["/x/overleaf_sync.py", "hook"]}))
 
     def test_rejects_other_commands(self):
-        self.assertFalse(cli._is_our_hook("echo hello"))
-        self.assertFalse(cli._is_our_hook(""))
-        self.assertFalse(cli._is_our_hook("overleaf-sync-now sync"))  # not the hook subcommand
+        self.assertFalse(cli._is_our_hook({"command": "echo hello"}))
+        self.assertFalse(cli._is_our_hook({"command": ""}))
+        self.assertFalse(cli._is_our_hook({"command": "overleaf-sync-now sync"}))  # not the hook subcommand
+
+    def test_a_command_that_runs_ours_among_others_is_the_users(self):
+        for command in ("~/bin/guard.sh && ~/.local/bin/overleaf-sync-now hook", "overleaf-sync-now hook || exit 2",
+                        "guard.sh; overleaf-sync-now hook", "guard.sh;overleaf-sync-now hook",
+                        "tee log | /x/overleaf-sync-now hook", "overleaf-sync-now hook 2>>log",
+                        "guard.sh\noverleaf-sync-now hook", "overleaf-sync-now hook\nguard.sh",
+                        "overleaf-sync-now hook & guard.sh", "timeout 60 overleaf-sync-now hook",
+                        "python3 guard.py overleaf-sync-now hook", "bash -c 'overleaf-sync-now hook'",
+                        "overleaf-sync-now hook 'unclosed"):
+            self.assertFalse(cli._is_our_hook({"command": command}), command)
+            self.assertTrue(cli._runs_our_hook({"command": command}), command)
+        self.assertFalse(cli._is_our_hook({"command": "bash", "args": ["-c", "guard.sh && overleaf-sync-now hook"]}))
 
 
 class HookInstallTests(unittest.TestCase):

@@ -19,12 +19,16 @@ import json
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import unittest
-import zipfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 from overleaf_sync_now import cli  # noqa: E402
 
@@ -42,8 +46,13 @@ class FakeResponse:
     def json(self):
         return json.loads(self.text)
 
+    def iter_content(self, size):
+        yield self.content
+
 
 class FakeSession:
+    login_cookies = {"overleaf_session2": "s%3Ax.y"}
+
     def __init__(self, responses):
         self.responses = list(responses)
         self.urls = []
@@ -85,7 +94,7 @@ class _Env(unittest.TestCase):
 
     def serve(self, *responses):
         self.session = FakeSession(responses)
-        cli.get_session = lambda force_refresh=False: self.session
+        cli.get_session = lambda: self.session
         return self.session
 
 
@@ -116,12 +125,12 @@ class UpdatesReplyTests(_Env):
         self.assertEqual(cm.exception.retry_after, 17)
 
     def test_other_statuses_raise_plain_runtime_error(self):
-        for status in (404, 500):
+        for status, kind in ((404, cli.ProjectNotFound), (500, RuntimeError)):
             with self.subTest(status=status):
                 self.serve(FakeResponse(status))
                 with self.assertRaises(RuntimeError) as cm:
                     cli.fetch_updates(PID)
-                self.assertIs(type(cm.exception), RuntimeError)
+                self.assertIs(type(cm.exception), kind)
                 self.assertIn(f"HTTP {status}", str(cm.exception))
 
     def test_html_login_page_with_200_is_invalid_json(self):
@@ -130,6 +139,15 @@ class UpdatesReplyTests(_Env):
             cli.fetch_updates(PID)
         self.assertIs(type(cm.exception), RuntimeError)
         self.assertIn("invalid JSON", str(cm.exception))
+
+    def test_an_unreadable_answer_is_not_called_a_network_failure(self):
+        import requests
+        r = requests.Response()   # its json() raises a requests exception
+        r.status_code, r._content = 200, LOGIN_PAGE.encode()
+        self.serve(r)
+        with self.assertRaises(RuntimeError) as cm:
+            cli.fetch_updates(PID)
+        self.assertFalse(cli._is_network_exception(cm.exception))
 
     def test_requests_the_project_updates_url(self):
         s = self.serve(FakeResponse(200, json.dumps({"updates": []})))
@@ -156,33 +174,151 @@ class UpdatesReplyTests(_Env):
 class ZipReplyTests(_Env):
     def test_status_mapping(self):
         for status, exc in ((401, cli.AuthExpired), (403, cli.AuthExpired),
-                            (429, cli.RateLimited), (404, RuntimeError)):
+                            (429, cli.RateLimited), (404, cli.ProjectNotFound)):
             with self.subTest(status=status):
                 self.serve(FakeResponse(status))
                 with self.assertRaises(exc) as cm:
                     cli.download_zip(PID)
                 if status == 404:
-                    self.assertIs(type(cm.exception), RuntimeError)
                     self.assertIn("HTTP 404", str(cm.exception))
 
     def test_200_body_that_is_not_a_zip(self):
-        # download_zip returns the bytes as they came; reading them as a zip
-        # raises zipfile.BadZipFile. The hook reports that as "refresh
-        # failed" and lets the call through (docs/architecture.md).
+        # download_zip returns the bytes as they came; the refresh says that
+        # they are not a zip and does not count the change as synced.
         self.serve(FakeResponse(200, LOGIN_PAGE))
         self.assertEqual(cli.download_zip(PID), LOGIN_PAGE.encode("utf-8"))
         folder = self.base / "proj"
         folder.mkdir()
-        cli._save_versions({PID: 4})
+        cli.VERSIONS_FILE.write_text(json.dumps({PID: 4}))
         updates = FakeResponse(200, json.dumps({"updates": [
             {"fromV": 4, "toV": 5, "pathnames": ["main.tex"],
              "meta": {"origin": {"kind": "web"}}},
             {"toV": 4},
         ]}))
         self.serve(updates, FakeResponse(200, LOGIN_PAGE))
-        with self.assertRaises(zipfile.BadZipFile):
+        with self.assertRaisesRegex(RuntimeError, "not a complete zip file"):
             cli.refresh_project(PID, folder)
         self.assertEqual(cli._load_versions()[PID], 4)  # not advanced
+
+
+class AccessTests(_Env):
+    """HTTP 403 means a dead session or a project this account may not read."""
+
+    def test_403_with_a_working_login_is_not_an_expired_login(self):
+        for state, kind in (("ok", cli.ProjectForbidden), ("rejected", cli.AuthExpired),
+                            ("unreachable", cli.AuthExpired)):
+            for call in (cli.fetch_updates, cli.download_zip):
+                with self.subTest(state=state, call=call.__name__), \
+                        mock.patch.object(cli, "_check_cookies", return_value=(state, None)) as check:
+                    self.serve(FakeResponse(403))
+                    with self.assertRaises(cli.AuthExpired) as cm:
+                        call(PID)
+                    self.assertIs(type(cm.exception), kind)
+                    self.assertFalse(check.call_args.kwargs["use_cache"])
+
+    def test_an_answer_proves_the_login(self):
+        self.serve(FakeResponse(200, '{"updates": []}'))
+        self.assertFalse(cli._cookies_recently_validated(FakeSession.login_cookies))
+        cli.fetch_updates(PID)
+        self.assertTrue(cli._cookies_recently_validated(FakeSession.login_cookies))
+        self.assertFalse(cli._cookies_recently_validated({"overleaf_session2": "another"}))
+
+
+class DeadlineTests(_Env):
+    """The hook gives up before its client kills it: a killed hook does not block."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(cli._DEADLINE.update, at=None)
+
+    def test_slow_download_is_stopped_with_advice(self):
+        r = FakeResponse(200, b"")
+
+        def chunks(size):
+            for _ in range(1000):
+                yield b"x"
+                cli._DEADLINE["at"] -= 1  # a second passes
+        r.iter_content, r.close = chunks, mock.Mock()
+        self.serve(r).mount = lambda *a: None
+        cli._DEADLINE["at"] = time.monotonic() + 5
+        with self.assertRaises(cli.NetworkUnavailable) as cm:
+            cli.download_zip(PID)
+        self.assertIn("has no time limit", str(cm.exception))
+        r.close.assert_called_once_with()
+
+    def test_a_download_that_stalls_half_way_is_stopped_in_time(self):
+        go_on = threading.Event()
+        self.addCleanup(go_on.set)
+        r = FakeResponse(200, b"")
+
+        def chunks(size):
+            yield b"x"
+            go_on.wait(5)  # no more data, and the connection stays open
+        r.iter_content = chunks
+        self.serve(r).mount = lambda *a: None
+        start = time.monotonic()
+        cli._DEADLINE["at"] = start + 0.2
+        with self.assertRaises(cli.DownloadTooSlow):
+            cli.download_zip(PID)
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_the_hooks_download_is_not_tried_again_after_a_stall(self):
+        mount = self.serve(FakeResponse(200, b"zip")).mount = mock.Mock()
+        cli._DEADLINE["at"] = time.monotonic() + 60
+        self.assertEqual(cli.download_zip(PID), b"zip")
+        self.assertEqual(mount.call_args.args[1].max_retries.read, 0)
+
+    def test_requests_do_not_wait_longer_than_the_deadline(self):
+        session = self.serve(FakeResponse(200, '{"updates": []}'))
+        seen = []
+        get = session.get
+        session.get = lambda url, **kw: seen.append(kw["timeout"]) or get(url, **kw)
+        cli.fetch_updates(PID)
+        cli._DEADLINE["at"] = time.monotonic() + 3
+        cli.fetch_updates(PID)
+        cli._DEADLINE["at"] = time.monotonic() - 3
+        cli.fetch_updates(PID)
+        self.assertEqual(seen[0], 15)
+        self.assertLessEqual(seen[1], 3.001)   # a standing clock and a rounded sum
+        self.assertGreater(seen[2], 0)
+
+    def test_the_hook_does_not_wait_again_for_an_answer(self):
+        cli.get_session = self._orig["get_session"]
+        with mock.patch.object(cli, "_check_cookies", return_value=("ok", None)), \
+                mock.patch.object(cli, "_load_cache", return_value=FakeSession.login_cookies):
+            self.assertEqual(cli.get_session().get_adapter(cli.BASE).max_retries.read, 2)
+            cli._DEADLINE["at"] = time.monotonic() + 100
+            self.assertEqual(cli.get_session().get_adapter(cli.BASE).max_retries.read, 0)
+
+    def test_a_manual_download_has_no_deadline_and_keeps_its_retries(self):
+        self.serve(FakeResponse(200, b"zip")).mount = mock.Mock(side_effect=AssertionError)
+        self.assertEqual(cli.download_zip(PID), b"zip")
+
+
+class DocVersionsTests(_Env):
+    def test_both_versions_are_rebuilt_from_the_diff(self):
+        body = {"diff": [{"u": "A. "}, {"i": "New. ", "meta": {}}, {"d": "Old. ", "meta": {}}, {"u": "Z."}]}
+        s = self.serve(FakeResponse(200, json.dumps(body)))
+        self.assertEqual(cli.fetch_doc_versions(PID, "a b.tex", 3, 7), ("A. Old. Z.", "A. New. Z."))
+        self.assertEqual(s.urls, [f"{cli.BASE}/project/{PID}/diff"])
+
+    def test_anything_else_is_none(self):
+        for r in (FakeResponse(200, '{"diff": {"binary": true}}'), FakeResponse(404), FakeResponse(403),
+                  FakeResponse(200, LOGIN_PAGE), FakeResponse(200, "[]"), FakeResponse(200, '{"diff": [1]}'),
+                  FakeResponse(200, '{"diff": [{"u": null}]}')):
+            self.serve(r)
+            self.assertIsNone(cli.fetch_doc_versions(PID, "a.tex", 3, 7))
+            self.assertIsNone(cli.fetch_doc_authors(PID, "a.tex", 3, 7))
+
+    def test_who_changed_the_file(self):
+        def by(*ids):
+            return {"users": [i and {"id": i, "first_name": "A"} for i in ids], "start_ts": 1, "end_ts": 2}
+        for parts, who in (([{"i": "New.", "meta": by("x")}, {"d": "Old.", "meta": by("y")}], {"x", "y"}),
+                           ([{"d": "Old.", "meta": by("x")}], {"x"}),
+                           ([{"d": "Old.", "meta": by("x")}, {"i": "New.", "meta": by(None)}], set()),  # not all known
+                           ([], set())):
+            self.serve(FakeResponse(200, json.dumps({"diff": [{"u": "A. "}, *parts]})))
+            self.assertEqual(cli.fetch_doc_authors(PID, "a.tex", 3, 7), who)
 
 
 def _dashboard(projects, *, total=None, meta=True, anchors=()):
@@ -205,6 +341,16 @@ def _proj(pid, name, **kw):
 
 
 class ProjectIndexTests(_Env):
+    def test_a_session_that_ended_is_no_network_failure(self):
+        for status, state, reason in ((401, "rejected", "auth"), (403, "rejected", "auth"), (403, "ok", "network"),
+                                      (500, "ok", "network")):
+            with self.subTest(status=status, state=state), \
+                    mock.patch.object(cli, "_check_cookies", return_value=(state, None)):
+                self.serve(FakeResponse(status))
+                outcome = {}
+                self.assertIsNone(cli._autolink_resolve("Paper", self.base, verbose=False, outcome=outcome))
+                self.assertEqual(outcome["reason"], reason)
+
     def test_prefetched_blob_is_parsed(self):
         page = _dashboard([_proj(PID, "Paper & Notes \"draft\""),
                            _proj(PID2, "Old", trashed=True, archived=True)], total=2)
@@ -238,7 +384,7 @@ class ProjectIndexTests(_Env):
         records = cli._refresh_projects_records()
         self.assertEqual([r["id"] for r in records], [PID])
         self.assertEqual(cli.INDEX_FILE.read_bytes(), before)
-        self.assertEqual(len(s.urls), 2)  # retried once with a fresh session
+        self.assertEqual(len(s.urls), 2)  # retried once
 
     def test_empty_parse_keeps_the_cached_index(self):
         self.serve(FakeResponse(200, _dashboard([_proj(PID, "Paper")])))
@@ -301,6 +447,28 @@ class TruncatedIndexTests(_Env):
         self.assertEqual(code, 2)
         self.assertIn("no living (non-trashed, non-archived) Overleaf project is named", err)
         self.assertNotIn("listed only", err)
+
+    def test_projects_refresh_never_shows_an_old_list_as_new(self):
+        def projects():
+            stdout, stderr, sys.stdout, sys.stderr = sys.stdout, sys.stderr, io.StringIO(), io.StringIO()
+            try:
+                cli.cmd_projects(["--refresh"])
+                code = 0
+            except SystemExit as e:
+                code = e.code
+            finally:
+                out, err = sys.stdout.getvalue(), sys.stderr.getvalue()
+                sys.stdout, sys.stderr = stdout, stderr
+            return code, out, err
+        self.serve(FakeResponse(200, _dashboard([_proj(PID, "Paper")], total=1)))
+        self.assertIn(PID, projects()[1])
+        for answer in (FakeResponse(500, ""), FakeResponse(200, "<html>something went wrong</html>")):
+            self.serve(answer)
+            code, out, err = projects()
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("could not fetch project list", err)
+        self.serve(FakeResponse(200, _dashboard([], total=0)))
+        self.assertEqual(projects()[:2], (0, "(This Overleaf account has no projects.)\n"))
 
     def test_projects_command_prints_a_note(self):
         cli.INDEX_FILE.write_text(json.dumps({

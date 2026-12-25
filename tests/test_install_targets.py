@@ -6,7 +6,7 @@ Pins:
     older ~/.codex/skills/overleaf location is removed so Codex lists it once.
   * nothing that is not ours is ever deleted (another skill named `overleaf`).
   * the Claude Code hook is exec form (`command` + `args`), matcher
-    Read|Edit|Write|Bash|PowerShell, explicit timeout; an old v0.0.x entry
+    Read|Edit|Write|Bash|PowerShell|Grep, explicit timeout; an old v0.0.x entry
     (matcher Edit|Write|MultiEdit, timeout 8, shell form) is replaced.
   * ~/.codex/hooks.json gets one idempotent PreToolUse entry (apply_patch|Bash,
     command + commandWindows), the previous file is backed up when it
@@ -20,9 +20,13 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 from overleaf_sync_now import cli  # noqa: E402
 
@@ -38,6 +42,7 @@ class InstallTargetsTests(unittest.TestCase):
         self._orig = {name: getattr(cli, name) for name in (
             "SKILL_TARGETS", "LEGACY_SKILL_TARGETS", "CLAUDE_SETTINGS", "CODEX_HOME",
             "CODEX_HOOKS", "cmd_setup", "_check_cookies", "_load_cache", "_cli_path",
+            "_hook_version",
         )}
         cli.SKILL_TARGETS = {
             "Claude Code": self.home / ".claude" / "skills" / "overleaf",
@@ -57,6 +62,8 @@ class InstallTargetsTests(unittest.TestCase):
         pathlib.Path(self.bin).parent.mkdir()
         pathlib.Path(self.bin).write_text("#!/bin/sh\n")
         cli._cli_path = lambda: self.bin
+        # It is not a real program: answer the health check's --version for it.
+        cli._hook_version = lambda argv: (cli._pkg_version(), None)
         self._stdout, self._stderr = sys.stdout, sys.stderr
         sys.stdout = self.out = io.StringIO()
         sys.stderr = self.err = io.StringIO()
@@ -71,7 +78,7 @@ class InstallTargetsTests(unittest.TestCase):
         cli.cmd_install(["--no-interactive"])
 
     def claude_handlers(self):
-        data = json.loads(cli.CLAUDE_SETTINGS.read_text())
+        data = json.loads(cli.CLAUDE_SETTINGS.read_text(encoding="utf-8"))
         return [(e.get("matcher"), h) for e in data["hooks"]["PreToolUse"] for h in e["hooks"]]
 
     def codex_groups(self):
@@ -91,7 +98,7 @@ class InstallTargetsTests(unittest.TestCase):
     def test_legacy_codex_copy_of_ours_is_removed(self):
         legacy = self.home / ".codex" / "skills" / "overleaf"
         legacy.mkdir(parents=True)
-        (legacy / "SKILL.md").write_text("---\nname: overleaf\n---\nRun overleaf-sync-now sync.\n")
+        (legacy / "SKILL.md").write_text("---\nname: overleaf\n---\n\n# overleaf-sync-now\n\nRun sync.\n")
         self.install()
         self.assertFalse(legacy.exists())
 
@@ -119,7 +126,7 @@ class InstallTargetsTests(unittest.TestCase):
         ours = [(m, h) for m, h in self.claude_handlers() if cli._is_our_hook(h)]
         self.assertEqual(len(ours), 1)
         matcher, h = ours[0]
-        self.assertEqual(matcher, "Read|Edit|Write|Bash|PowerShell")
+        self.assertEqual(matcher, "Read|Edit|Write|Bash|PowerShell|Grep")
         self.assertEqual(h["command"], self.bin)
         self.assertEqual(h["args"], ["hook"])
         self.assertEqual(h["timeout"], cli.HOOK_TIMEOUT_SECONDS)
@@ -150,7 +157,7 @@ class InstallTargetsTests(unittest.TestCase):
 
     def test_is_our_hook_exec_form(self):
         self.assertTrue(cli._is_our_hook({"command": FAKE_BIN, "args": ["hook"]}))
-        self.assertTrue(cli._is_our_hook("overleaf-sync-now", ["hook"]))
+        self.assertTrue(cli._is_our_hook({"command": "overleaf-sync-now", "args": ["hook"]}))
         self.assertFalse(cli._is_our_hook({"command": FAKE_BIN, "args": ["sync"]}))
         self.assertFalse(cli._is_our_hook({"command": "node", "args": ["hook.js"]}))
 
@@ -166,9 +173,19 @@ class InstallTargetsTests(unittest.TestCase):
         self.assertEqual(h["command"], f"{shlex.quote(self.bin)} hook")
         self.assertIn("fake bin", h["command"])  # path with a space stays one word
         self.assertIn("commandWindows", h)
-        self.assertTrue(cli._is_our_hook(h["commandWindows"]))
+        self.assertTrue(cli._is_our_hook({"commandWindows": h["commandWindows"]}))
         self.assertGreaterEqual(h["timeout"], 120)
         self.assertIn("/hooks", self.out.getvalue())  # trust instruction printed
+
+    def test_codex_windows_command_quotes_what_powershell_would_read_as_syntax(self):
+        bare, quoted = "{} hook", '& "{}" hook'
+        for user, form in (("An", bare), ("Zoë-1.x", bare), ("HANLUL~1", bare), ("An Li", quoted),
+                           ("O'Brien", quoted), ("R&D", quoted), ("a(b)", quoted), ("a$b", quoted)):
+            path = f"C:\\Users\\{user}\\.local\\bin\\overleaf-sync-now.exe"
+            with mock.patch.object(cli, "_cli_path", lambda path=path: path), mock.patch.object(cli.os, "name", "nt"):
+                command = cli._hook_command_windows()
+            self.assertEqual(command, form.format(path.replace("$", "`$")))
+            self.assertTrue(cli._is_our_hook({"command": command}), command)
 
     def test_codex_hook_idempotent_and_backed_up_once(self):
         cli.CODEX_HOOKS.write_text(json.dumps({"hooks": {"PreToolUse": [
@@ -198,7 +215,9 @@ class InstallTargetsTests(unittest.TestCase):
 
     def test_broken_codex_hooks_json_left_alone(self):
         cli.CODEX_HOOKS.write_text("{broken")
-        self.install()
+        with self.assertRaises(SystemExit) as cm:  # Codex is not protected: say so with exit 1
+            self.install()
+        self.assertEqual(cm.exception.code, 1)
         self.assertEqual(cli.CODEX_HOOKS.read_text(), "{broken")
         self.assertTrue(list(cli.CODEX_HOME.glob("hooks.json.broken-*")))
         # Claude side still installed.
@@ -215,7 +234,7 @@ class InstallTargetsTests(unittest.TestCase):
         self.install()
         legacy = self.home / ".codex" / "skills" / "overleaf"
         legacy.mkdir(parents=True)
-        (legacy / "SKILL.md").write_text("overleaf-sync-now old copy")
+        (legacy / "SKILL.md").write_text("# overleaf-sync-now\n\nold copy")
         cli.cmd_uninstall([])
         for t in list(cli.SKILL_TARGETS.values()) + [legacy]:
             self.assertFalse(t.exists(), t)
@@ -300,6 +319,16 @@ class InstallTargetsTests(unittest.TestCase):
         self.assertIn("nothing was installed", self.err.getvalue())
         self.assertNotIn("Install complete", self.out.getvalue())
 
+    def test_an_agents_folder_alone_is_not_enough(self):
+        for d in (".claude", ".codex"):
+            (self.home / d).rmdir()
+        with self.assertRaises(SystemExit) as cm:
+            self.install()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("nothing was installed", self.err.getvalue())
+        self.assertNotIn("Install complete", self.out.getvalue())
+        self.assertEqual(list((self.home / ".agents").iterdir()), [])
+
     # ---- settings.json: symlinks, non-ASCII, backup, mode ----
     def test_symlinked_settings_written_through_with_backup(self):
         import os
@@ -343,11 +372,19 @@ class InstallTargetsTests(unittest.TestCase):
             out = self.out.getvalue()
             self.assertIn(str(marker), out)
             self.assertIn("--remove-markers", out)
+            self.assertIn("Overleaf ignores dotfiles that come from Dropbox", out)
             self.assertIn(str(data), out)
             self.assertIn("Clear Sessions", out)
+            self.assertNotIn("collaborators", out)  # Overleaf ignores the markers
+            self.assertNotIn("sync .", out)  # works only inside a project folder
             self.assertTrue(marker.exists())
-            cli.cmd_uninstall(["--remove-markers"])
+            self.out.truncate(0)
+            with mock.patch("sys.stderr", new=io.StringIO()) as err:
+                # The usual place holds the folder that is named here, too.
+                cli.cmd_uninstall(["--remove-markers", str(proj)])
         self.assertFalse(marker.exists())
+        self.assertEqual(self.out.getvalue().count("removed marker"), 1)
+        self.assertEqual(err.getvalue(), "")
 
     def test_read_only_settings_target_does_not_stop_codex_install(self):
         # settings.json links into a read-only store (nix / home-manager).
@@ -373,7 +410,7 @@ class InstallTargetsTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 1)
         err = self.err.getvalue()
         self.assertIn("Claude Code hook: NOT installed", err)
-        self.assertIn('"matcher": "Read|Edit|Write|Bash|PowerShell"', err)
+        self.assertIn('"matcher": "Read|Edit|Write|Bash|PowerShell|Grep"', err)
         # The Codex step still ran.
         self.assertTrue(any("overleaf-sync-now" in h.get("command", "")
                             for g in self.codex_groups() for h in g["hooks"]))
@@ -419,7 +456,7 @@ class InstallTargetsTests(unittest.TestCase):
         # duplicate ~/.codex/skills copy.
         for t in list(cli.SKILL_TARGETS.values()) + list(cli.LEGACY_SKILL_TARGETS.values()):
             t.mkdir(parents=True)
-            (t / "SKILL.md").write_text("old overleaf-sync-now skill")
+            (t / "SKILL.md").write_text("# overleaf-sync-now\n\nold skill")
         cli.CLAUDE_SETTINGS.write_text(json.dumps({"hooks": {"PreToolUse": [
             {"matcher": "Edit|Write|MultiEdit",
              "hooks": [{"type": "command", "command": '"/x/overleaf-sync-now" hook', "timeout": 8}]},

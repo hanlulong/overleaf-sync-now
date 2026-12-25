@@ -27,6 +27,9 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 import requests  # noqa: E402
 from urllib3.connection import HTTPSConnection  # noqa: E402
@@ -93,7 +96,7 @@ class _Env(unittest.TestCase):
         self.data.mkdir()
         self._orig = {name: getattr(cli, name) for name in (
             "CACHE_DIR", "CACHE_FILE", "STATE_FILE", "VERSIONS_FILE", "INDEX_FILE",
-            "WEB_REMOVED_FILE", "_VALIDATION_FILE", "_resolve_cookies",
+            "WEB_REMOVED_FILE", "_VALIDATION_FILE", "_browser_cookie_candidates",
         )}
         cli.CACHE_DIR = self.data
         cli.CACHE_FILE = self.data / "cookies.json"
@@ -103,7 +106,7 @@ class _Env(unittest.TestCase):
         cli.WEB_REMOVED_FILE = self.data / "web-removed.json"
         cli._VALIDATION_FILE = self.data / ".validated-at"
         self.chain_calls = []
-        cli._resolve_cookies = lambda interactive=False, **kw: self.chain_calls.append(1)
+        cli._browser_cookie_candidates = lambda: self.chain_calls.append(1) or ()
         self.net_error = dns_failure()
         self.status = None
         test = self
@@ -193,7 +196,7 @@ class GetSessionTests(_Env):
     def test_rejected_cookie_still_raises_authexpired(self):
         self.cookie()
         self.status = 302
-        cli._resolve_cookies = lambda interactive=False, **kw: None
+        cli._browser_cookie_candidates = lambda: ()
         with self.assertRaises(cli.AuthExpired):
             cli.get_session()
 
@@ -224,7 +227,7 @@ class HookOfflineTests(_Env):
         # Validation cache expired (none written), cookie cached, no network.
         self.cookie()
         for tool in ("Read", "Edit"):
-            cli._save_state({})
+            cli.STATE_FILE.write_text(json.dumps({}))
             code, err = self.run_hook(tool)
             self.assertEqual(code, 0, err)
             self.assertIn("Could not reach Overleaf", err)
@@ -287,9 +290,9 @@ class CommandMessagesTests(_Env):
 
     def test_doctor_says_unknown_not_invalid(self):
         self.cookie()
-        cli._resolve_cookies = self._orig["_resolve_cookies"]  # the real chain
+        cli._browser_cookie_candidates = self._orig["_browser_cookie_candidates"]  # the real chain
         # Keep the per-browser diagnostics away from any real browser store.
-        with mock.patch.dict(sys.modules, {"rookiepy": None, "browser_cookie3": None}):
+        with mock.patch.dict(sys.modules, {"browser_cookie3": None}):
             code, out = self.capture(cli.cmd_doctor, [str(self.base)])
         self.assertIn("could not reach Overleaf", out)
         self.assertNotIn("INVALID (rejected", out)
@@ -300,15 +303,15 @@ class CommandMessagesTests(_Env):
         # Overleaf unreachable a cookie found there could not be checked.
         import types
         calls = []
-        fake = types.ModuleType("rookiepy")
-        for name in cli.CHROMIUM_COOKIE_FNS:
+        fake = types.ModuleType("browser_cookie3")
+        for name in cli.ALL_COOKIE_FNS:
             setattr(fake, name, lambda *a, _n=name, **k: calls.append(_n) or [])
         self.cookie()
-        cli._resolve_cookies = self._orig["_resolve_cookies"]
-        with mock.patch.dict(sys.modules, {"rookiepy": fake, "browser_cookie3": fake}):
+        cli._browser_cookie_candidates = self._orig["_browser_cookie_candidates"]
+        with mock.patch.dict(sys.modules, {"browser_cookie3": fake}):
             code, out = self.capture(cli.cmd_doctor, [str(self.base)])
         self.assertEqual(calls, [])
-        self.assertIn("Browser cookie stores: skipped", out)
+        self.assertIn("Installed browsers: skipped", out)
         self.assertIn("UNKNOWN", out)
 
     def test_save_cookie_says_could_not_reach_and_saves_nothing(self):

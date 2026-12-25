@@ -2,6 +2,207 @@
 
 All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://semver.org/).
 
+## 0.6.0 — 2026-12-25
+
+A release about not losing text, on either side. A review found several ways
+in which a web edit or a local edit could still disappear without a word. Most
+are closed. Where Overleaf leaves no way to close one, the tool now looks for
+the loss afterwards and reports it; "Known limitations" in the README lists
+what it still cannot see.
+
+**After upgrading, re-run `overleaf-sync-now install`** (`status` shows
+`Install: NEEDS ATTENTION` until you do): the Claude Code hook now also covers
+`Grep`, and the skill has new instructions. You may have to run
+`overleaf-sync-now login` once. The first check of each project compares every
+file, because 0.5 could record a version that it had not pulled. If a folder
+was linked by hand to a project with another name, and you also have a project
+with the folder's name, run `link` once more on each computer.
+
+### Added
+
+- **Overwritten web edits are found and reported.** Overleaf does not merge a
+  file that arrives from Dropbox; it replaces its own copy. When a web edit was
+  followed by a Dropbox save of the same file, the tool now looks at that edit
+  in the project's history (`GET /project/<id>/diff`). If its words are gone,
+  or are back in the place from which they were moved, the web version is saved
+  in `<DATA_DIR>/conflicts/`, and the user and the agent get a note that quotes
+  these sentences. 0.5.2 treated this case as "nothing changed". The first
+  check after the upgrade also looks back to the last one that 0.5 made.
+- **`overleaf-sync-now diff [folder|file]`** compares the local copy with
+  Overleaf and changes nothing (exit code 0 equal, 1 different, 2 failed).
+- **`sync --force <file>`** takes Overleaf's version of one file. In 0.5.2 the
+  same command replaced every file of the project. With the project folder,
+  `--force` still does that; a subfolder is refused.
+- **`login --force`** logs in again, for example with another account.
+- **`status` lists Dropbox "conflicted copy" files** in the project.
+- **Dropbox's apps folder is recognised under translated names**
+  (Aplicaciones, Applications, Applicazioni, Aplicativos, Aplikacje, 应用,
+  應用程式, アプリ, 앱, Приложения and others). `OVERLEAF_SYNC_APPS_DIR` adds
+  one more folder. Before, projects there were not protected at all.
+- **Claude Code's `Grep` tool is covered** (on Windows it is on by default).
+- **Python 3.15** is supported. `browser_cookie3` cannot be installed there
+  without a compiler yet, so use `login`.
+
+### Security
+
+- **A link that came with the project is no longer trusted blindly.** Everybody
+  who can edit a project can add a `.overleaf-project` file to it, and Overleaf
+  may send it to your Dropbox. Such a file could make the tool pull another of
+  your projects into the shared folder. If the file names a project with
+  another name than the folder, although one with the folder's name exists,
+  nothing is pulled until you run `link` on that computer. A file such as
+  `.Overleaf-Project`, which macOS and Windows take for the same name, could
+  replace the local link and is now skipped.
+- **Paths in the commands that the tool prints are quoted** so that a shell
+  runs nothing that a project or file name contains, such as `$(...)`.
+  `projects` and `status` escape control characters in names.
+- **Only cookies of overleaf.com and its subdomains are read** from a browser.
+  Before, any domain that contained `overleaf.com` counted. The session is sent
+  over https only, also after a redirect.
+- **Backups of `settings.json` and `hooks.json` are readable by you only.**
+  They can hold API keys. `install` and `uninstall` also correct the mode of
+  the copies that older versions made.
+
+### Fixed: text could be lost
+
+- **A co-author's Dropbox saves were taken for our own** and never pulled.
+  Every save through Dropbox has the same origin in Overleaf's history; the
+  user id now tells them apart.
+- **Unsent local edits were replaced without saying so** when the same file had
+  also changed on the web. 0.5.2 reported it like any other pull. Overleaf's
+  version is still pulled (the local one goes to `backups/`), but the hook now
+  says that both sides had changed the file, and blocks the next edit once.
+  This includes the second of two quick saves, when only the first had reached
+  Overleaf.
+- **A web change that failed to arrive did not stop an edit.** If the download
+  failed, or a file was locked or could not be written, the edit went through
+  with only a warning. If a file was missing from the download, the version was
+  even recorded as synced. The change now stays pending, `sync` exits 1 and says
+  so, and an edit of that file is blocked until it is here.
+- **An edit went through after another call had pulled the file**, for example
+  a parallel call in the same turn, a subagent or a second session. The pull
+  is now remembered for each agent until it has read the file. This covers
+  whole-file writes, edits by line number and edits that remove a whole range,
+  which do not notice by themselves that the text has changed. A web edit that
+  Dropbox itself delivered after the agent had read the file counts as well.
+- **A pull could undo what a co-author was typing.** The file it writes goes
+  back to Overleaf through Dropbox and replaces the text there. A file that was
+  edited on overleaf.com in the last 90 seconds is now left for later, unless
+  the agent is about to use that very file.
+- **An edit went through when the whole project had to be compared and the
+  download failed.** It is now blocked after a long gap, and on a first sync
+  that is too slow for the hook. After another download error on a first sync
+  it still goes through with a note, unless a newer web edit of the file is
+  known.
+- **A slow or stalled download could outlast the hook's time limit.** The
+  client then kills the hook and lets the edit through. The hook now stops in
+  time, and blocks if a web change to the file is known.
+- **Shell commands are parsed instead of searched for file names.** A dense
+  line of LaTeX or a long text without spaces could keep the hook busy past its
+  time limit, and writes such as `sed -I`, one inside `echo "$(…)"`,
+  `> My\ Paper/main.tex` or `cp a.tex "<project>/"` were not recognised. If a
+  command does not show which file it writes, all LaTeX files of the project
+  are guarded.
+- **An internal error in the hook let the edit through.** It now blocks an
+  edit in an Overleaf folder.
+- **A command over several projects** (`cp a.tex Paper1/ && cp a.tex Paper2/`,
+  or a search and replace over all of `Apps/Overleaf`) checks each project it
+  may write to, and names the project in each message.
+- **A bulk edit could bring back a file that was deleted or renamed on
+  Overleaf** when the command did not name the file. It is now blocked while
+  such an old copy is still in the folder.
+- **Chains of renames and deletes on the web** (rename and back, delete and
+  create again) are replayed in order instead of being read one by one.
+- **Two local folders linked to one project** shared one sync state, so the
+  second looked up to date. Each now has its own.
+- **A copied or renamed project folder** followed the original's project and
+  was overwritten with its text. The folder is now matched by its own name; if
+  the project was renamed on Overleaf too, the link is kept. If you had linked
+  the folder with `link`, the tool asks for `link` again as soon as there is a
+  project with the new name. A copy or a mount of the folder outside
+  `Apps/Overleaf`, for example in a dev container, is not checked until you run
+  `link` there.
+- **Two projects with one name:** a failed check of one of them no longer
+  counts as evidence for the other.
+
+### Fixed: other
+
+- **HTTP 403 for a project is no longer reported as an expired login** when
+  the login works. The message says that this account cannot read the project.
+  HTTP 404 has its own message, too. Both block edits.
+- **`login` could save a logged-out visitor's cookie** and report success if
+  the previous session had been checked within the last minute.
+- **`install` keeps your settings and the position of the hook entry** in both
+  clients' files (`onFailure`, a longer timeout, a wider matcher) and does not
+  touch a file that is already right. Codex ties its trust to the position, so
+  a needless rewrite made it skip the hook until it was trusted again.
+- **`install` replaces only its own `SKILL.md`** instead of the whole folder.
+  An edited one is copied to `<DATA_DIR>/backups/skill/` first. A skill that
+  only mentions this tool is no longer taken for ours.
+- **A hook of your own that runs overleaf-sync-now inside a longer command**
+  was removed by `install` and `uninstall`. It is now left alone and named.
+- `install` says so when `disableAllHooks` keeps the hook from running,
+  instead of reporting that edits are protected.
+- `install` writes the path of the copy you are running, accepts settings
+  files with a byte order mark or empty ones, and handles each client on its
+  own if the other's file is broken.
+- `status` and `doctor` also check that the hook's command starts, report
+  `disableAllHooks`, and give the real reason why a folder has no project.
+  `Last sync` is the last time that everything was checked, not the last try.
+  (Before the first check after an upgrade, it is the time 0.5 recorded.)
+- Without a login, the full instructions come once in ten minutes instead of
+  with every file that is read. A blocked edit always has them.
+- Only LaTeX files are written into dot folders, and nothing into `.git`.
+  Files that differ only in line endings count as equal.
+- Common commands that change no LaTeX file (loops, `timeout 120 latexmk`,
+  `git --no-pager diff`, `git commit`, `fd`, `tree`) are no longer taken for
+  writes, so they are not blocked.
+- Reading a file that is known to be older than Overleaf's version gives a
+  note that says so. An empty answer from Overleaf's history is reported
+  instead of being taken for "nothing changed".
+- On Windows, messages are written in UTF-8, so accented names reach the agent
+  intact, and the Codex hook starts from a folder such as `O'Brien` or `R&D`.
+- One file that cannot be read, backed up or written no longer stops the pull
+  of the others, and a pull that was cut off leaves no temporary files in the
+  Dropbox folder.
+- A file named in another spelling (upper and lower case, accents) is guarded
+  too when it was renamed or deleted on Overleaf, or saved here a moment ago.
+- Commands end with one line instead of a traceback when a folder is
+  read-only, the disk is full or the terminal cannot show a character.
+- `OVERLEAF_SYNC_DATA_DIR` accepts `~`. Private files are created with mode
+  0600 instead of being changed to it afterwards.
+- A session in one browser no longer hides a login in another.
+
+### Changed
+
+- **`rookiepy` is gone, and `playwright` is an optional extra**
+  (`patchright` does its job). The install is about 160 MB smaller, and on
+  macOS each browser asks for the keychain at most once per command.
+- **The hook uses only the saved session.** It no longer opens the `login`
+  browser profile in the background. Overleaf ends a session after about 5
+  days without use, so after a longer break one edit is blocked and `login` is
+  needed. The docs used to say "weeks".
+- **`sync` names the files it changed, and exits 1** when something on
+  Overleaf is not here afterwards. That includes a file saved locally in the
+  last 30 seconds (`--wait` waits for it).
+- **`projects --refresh` fails** when Overleaf's list cannot be read, instead
+  of showing the old one.
+- **`install` stops with an error** when it finds neither Claude Code nor
+  Codex, also if there is a `~/.agents` folder. Before, it put the skill there
+  and reported success, although no hook was installed.
+- **The daily check of a link** says when the project is trashed, archived,
+  read-only, shared only by link, or not the only one of its name. In those
+  cases Overleaf does not sync it with Dropbox, so local edits do not reach it.
+
+### Docs
+
+- The README is shorter and says what the tool cannot do: the gap until
+  Overleaf has processed a save, `@file` mentions, MCP file tools, and saves
+  by two people that Overleaf's history merges into one entry.
+- When Overleaf's official MCP server (December 2026) is the better choice.
+  The table of related projects was checked again and is dated.
+- Codex 0.166 or later is needed (0.174 on Windows).
+
 ## 0.5.2 — 2026-11-07
 
 Small fix release. **After upgrading, re-run `overleaf-sync-now install`**

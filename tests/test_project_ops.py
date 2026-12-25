@@ -23,6 +23,9 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 from overleaf_sync_now import cli  # noqa: E402
 
@@ -78,7 +81,7 @@ class ProjectOpsRefreshTests(unittest.TestCase):
         cli.fetch_updates = lambda pid: {"updates": updates}
 
     def _seed(self, toV):
-        cli._save_versions({self.pid: toV})
+        cli.VERSIONS_FILE.write_text(json.dumps({self.pid: toV}))
 
     def _cached(self):
         return cli._load_versions().get(self.pid)
@@ -207,6 +210,7 @@ class ProjectOpsRefreshTests(unittest.TestCase):
                      "project_ops": [{"add": {"pathname": "new.tex"}, "atV": 10}]}):
             with self.subTest(upd=upd):
                 self._seed(10)
+                cli._extracted_file().unlink(missing_ok=True)
                 self._old_file("main.tex", "OLD")
                 self.dl_calls = 0
                 self._updates([upd, {"toV": 10}])
@@ -288,22 +292,20 @@ class ProjectOpsRefreshTests(unittest.TestCase):
         self.assertEqual(cli.web_removed_paths(self.pid, self.folder), {"old.tex": None})
 
 
-class CollectWebFileOpsTests(unittest.TestCase):
+class ReplayFileOpsTests(unittest.TestCase):
     def test_rename_chain(self):
         # a -> b, then b -> c: a and b are gone, c is present.
         updates = [
             {"toV": 3, "project_ops": [{"rename": {"pathname": "b.tex", "newPathname": "c.tex"}, "atV": 2}]},
             {"toV": 2, "project_ops": [{"rename": {"pathname": "a.tex", "newPathname": "b.tex"}, "atV": 1}]},
         ]
-        present, removed = cli._collect_web_file_ops(updates)
-        self.assertEqual(present, {"c.tex"})
-        self.assertEqual(removed, {"a.tex": "b.tex", "b.tex": "c.tex"})
+        self.assertEqual(cli._replay_file_ops(updates), {
+            "a.tex": (False, "b.tex", False), "b.tex": (False, "c.tex", False), "c.tex": (True, None, False)})
 
     def test_malformed_ops_ignored(self):
-        present, removed = cli._collect_web_file_ops([
+        self.assertEqual(cli._replay_file_ops([
             {"toV": 2, "project_ops": ["junk", {"add": {}}, {"rename": {"pathname": ""}}, {}]},
-        ])
-        self.assertEqual((present, removed), (set(), {}))
+        ]), {})
 
 
 if __name__ == "__main__":

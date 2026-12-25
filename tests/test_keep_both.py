@@ -29,9 +29,13 @@ import tempfile
 import time
 import unittest
 import zipfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _env  # noqa: E402,F401
 
 from overleaf_sync_now import cli  # noqa: E402
 
@@ -54,6 +58,9 @@ def upd(fromV, toV, paths, minutes_ago, kind="web"):
 
 class _Env(unittest.TestCase):
     def setUp(self):
+        # Per test, not per import: "6 s ago" must not age with the suite.
+        global NOW
+        NOW = time.time()
         self._tmp = tempfile.TemporaryDirectory()
         base = pathlib.Path(self._tmp.name).resolve()
         self.data = base / "data"
@@ -137,7 +144,7 @@ class KeepBothTests(_Env):
         # Cached toV 5; the first page only reaches back to toV 40, so the
         # whole zip is compared. Web edits only touched other.tex. intro.tex
         # was edited locally 10 min ago and is not in the page at all.
-        cli._save_versions({PID: 5})
+        cli._atomic_write_text(cli.VERSIONS_FILE, json.dumps({PID: 5}))
         intro = self.local("intro.tex", "INTRO + LOCAL EDIT\n", minutes_ago=10)
         other = self.local("other.tex", "OTHER OLD\n", minutes_ago=600)
         self.zip_files = {"intro.tex": "INTRO\n", "other.tex": "OTHER WEB\n"}
@@ -151,7 +158,7 @@ class KeepBothTests(_Env):
         self.assertEqual(self.toV(), 50)
 
     def test_history_rewind_uses_the_same_rule(self):
-        cli._save_versions({PID: 100})  # newer than anything Overleaf reports
+        cli._atomic_write_text(cli.VERSIONS_FILE, json.dumps({PID: 100}))  # newer than anything Overleaf reports
         main = self.local("main.tex", "LOCAL NEWER\n", minutes_ago=2)
         self.zip_files = {"main.tex": "OVERLEAF\n"}
         self.updates([upd(49, 50, ["main.tex"], minutes_ago=30)])
@@ -161,7 +168,7 @@ class KeepBothTests(_Env):
         self.assertEqual(self.toV(), 50)
 
     def test_targeted_pull_takes_overleaf_and_backs_up(self):
-        cli._save_versions({PID: 10})
+        cli._atomic_write_text(cli.VERSIONS_FILE, json.dumps({PID: 10}))
         main = self.local("main.tex", "LOCAL\n", minutes_ago=10)
         self.zip_files = {"main.tex": "WEB\n"}
         self.updates([upd(10, 11, ["main.tex"], minutes_ago=20), upd(9, 10, [], minutes_ago=90)])
@@ -178,6 +185,10 @@ class KeepBothTests(_Env):
         self.assertEqual(self.copies("backups"), {"main.tex": "LOCAL NEWER\n"})
 
     def test_backup_never_overwrites_an_earlier_backup(self):
+        # Both pulls in the same second, so both backups want the same path.
+        stamp = mock.patch.object(cli, "_stamp", return_value="20260101-000000")
+        stamp.start()
+        self.addCleanup(stamp.stop)
         p = self.folder / "a.tex"
         p.write_text("v1")
         os.utime(p, (NOW - 3600, NOW - 3600))
@@ -228,7 +239,8 @@ class ExtractSafetyTests(_Env):
                 report=report)
         finally:
             os.chmod(main, 0o644)
-        self.assertEqual((n_written, n_protected), (0, 1))
+        self.assertEqual((n_written, n_protected), (0, 0))
+        self.assertTrue(report["failed"]["main.tex"][1])  # holds the version: try again
         self.assertEqual(main.read_text(), "LOCAL\n")
         self.assertIn("can't be backed up", self.err.getvalue())
 
@@ -246,7 +258,7 @@ class SyncWaitTests(_Env):
     def setUp(self):
         super().setUp()
         (self.folder / cli.PROJECT_MARKER).write_text(json.dumps({"project_id": PID}))
-        cli._save_versions({PID: 10})
+        cli._record_version(PID, 10, time.time() - 3600)
         self.main = self.local("main.tex", "LOCAL SAVE\n", minutes_ago=0.1)  # 6 s ago
         self.zip_files = {"main.tex": "WEB EDIT\n"}
         self.updates([upd(10, 11, ["main.tex"], minutes_ago=0.05), upd(9, 10, [], minutes_ago=90)])
@@ -272,7 +284,7 @@ class SyncWaitTests(_Env):
         code, out = self.sync("--wait")
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.slept), 1)
-        self.assertTrue(20 <= self.slept[0] <= 31, self.slept)
+        self.assertTrue(0 < self.slept[0] <= 31, self.slept)
         self.assertIn("Waiting", out)
         self.assertEqual(self.main.read_text(), "WEB EDIT\n")
         self.assertEqual(self.copies("backups"), {"main.tex": "LOCAL SAVE\n"})
@@ -280,7 +292,9 @@ class SyncWaitTests(_Env):
 
     def test_without_wait_the_file_stays_protected(self):
         code, out = self.sync()
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)  # the web version is not here
+        self.assertIn("sync --wait", out)
+        self.assertNotIn("--force", out)  # with a folder it would replace every file
         self.assertEqual(self.slept, [])
         self.assertEqual(self.main.read_text(), "LOCAL SAVE\n")
         self.assertEqual(self.toV(), 10)
@@ -291,6 +305,10 @@ class HookSummaryTests(_Env):
         super().setUp()
         (self.folder / cli.PROJECT_MARKER).write_text(json.dumps({"project_id": PID}))
         cli.CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    def next_turn(self):
+        """Let the few seconds pass in which calls count as one turn."""
+        cli._asked_file().unlink()
 
     def run_hook(self, tool, path):
         sys.stdin = io.StringIO(json.dumps({"tool_name": tool, "hook_event_name": "PreToolUse",
@@ -316,7 +334,7 @@ class HookSummaryTests(_Env):
         self.updates([upd(9, 10, ["main.tex"], minutes_ago=5)])
         code, err = self.run_hook("Read", main)
         self.assertEqual(code, 0)
-        self.assertIn("My JMP: pulled newer Overleaf content into main.tex.", err)
+        self.assertIn('"My JMP": pulled newer Overleaf content into main.tex.', err)
         self.assertIn("Previous local versions:", err)
 
     def test_summary_reaches_user_and_model_as_json(self):
@@ -360,6 +378,9 @@ class HookSummaryTests(_Env):
         self.assertIn("Conflict: main.tex differs from Overleaf's copy", err)
         self.assertIn(str(self.data / "conflicts" / PID), err)
         code, err = self.run_hook("Edit", main)
+        self.assertEqual(code, 2, "a second edit sent in the same turn was not told about it")
+        self.next_turn()
+        code, err = self.run_hook("Edit", main)
         self.assertEqual(code, 0, err)
         self.assertEqual(main.read_text(), "LOCAL NEWER\n")
 
@@ -383,7 +404,8 @@ class HookSummaryTests(_Env):
         self.assertIn(str(self.data / "conflicts" / PID), err)
         self.assertEqual(main.read_text(), "LOCAL NEWER\n")
         # Version advanced: after the user decides, the retry goes through.
-        cli._save_state({})
+        cli._atomic_write_text(cli.STATE_FILE, json.dumps({}))
+        self.next_turn()
         code, err = self.run_hook("Edit", main)
         self.assertEqual(code, 0, err)
 
@@ -404,6 +426,7 @@ class HookSummaryTests(_Env):
         self.assertIn("is no longer there", err)
         self.assertIn("History on overleaf.com", err)
         self.assertNotIn("diff ", err)
+        self.next_turn()
         code, err = self.run_hook("Edit", main)
         self.assertEqual(code, 0, err)
 
@@ -426,7 +449,7 @@ class FileModeTests(_Env):
     def _pull_main(self, mode):
         main = self.local("main.tex", "STALE\n", minutes_ago=60)
         os.chmod(main, mode)
-        cli._save_versions({PID: 9})
+        cli._atomic_write_text(cli.VERSIONS_FILE, json.dumps({PID: 9}))
         self.zip_files = {"main.tex": "WEB\n", "new.tex": "NEW\n"}
         self.updates([upd(9, 10, ["main.tex", "new.tex"], minutes_ago=5)])
         cli.refresh_project(PID, self.folder)

@@ -23,7 +23,6 @@ cookies.json
 state.json
 projects.json
 .overleaf-sync/
-.overleaf-data/
 
 # Test artifacts (one-off test scripts in the repo root, not the unit-test
 # suite under tests/ — keep that committed).

@@ -3,8 +3,8 @@
 Pins:
   * fail-closed resolution: a path under Apps/Overleaf/<name>/ whose project
     cannot be resolved (no auth, no match, ambiguous name) BLOCKS writes
-    (exit 2) and only warns on reads. These run the REAL resolve_project /
-    find_linked_folder against fixtures, not a stub.
+    (exit 2) and only warns on reads. These run the REAL resolve_project
+    against fixtures, not a stub.
   * Bash / PowerShell commands are scanned for LaTeX paths; Codex apply_patch
     payloads are parsed for `*** Update/Add/Delete File:` / `*** Move to:`.
   * reads debounce for 30 s, writes for only 3 s (Read then Write probes twice).
@@ -26,14 +26,23 @@ import tempfile
 import time
 import unittest
 import zipfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "tests"))
 
-from overleaf_sync_now import cli  # noqa: E402
+import _env  # noqa: E402,F401
+
+from overleaf_sync_now import cli, hook_targets  # noqa: E402
 
 PID = "e" * 24
 PID2 = "f" * 24
+
+
+def _is_read_only(cmd, tool="Bash"):
+    """True when the parser finds no write to a LaTeX file in the command."""
+    return not hook_targets._parse(tool, cmd, os.sep).writes
 
 
 class _HookHarness(unittest.TestCase):
@@ -117,9 +126,61 @@ class _HookHarness(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class FailClosedResolutionTests(_HookHarness):
     def _no_auth(self):
-        def boom(force_refresh=False):
+        def boom():
             raise cli.AuthExpired("No valid Overleaf cookies.\n\n" + cli._AUTH_RECOVERY)
         cli.get_session = boom
+
+    def test_bulk_edit_of_a_folder_named_only_as_the_search_root_blocks(self):
+        def no_login(pid, folder):
+            raise cli.AuthExpired("HTTP 403")
+        self.on_refresh = no_login
+        folder, other = self.project("Paper"), self.base / "other"
+        (other / "src").mkdir(parents=True)
+        (other / "src" / "a.tex").write_text("x")
+
+        def run(cmd):
+            payload = {"tool_name": "Bash", "cwd": str(other), "tool_input": {"command": cmd}}
+            return self.run_hook(payload)[0]
+        edit = "xargs sed -i s/a/b/"
+        for cmd in (
+            f"find '{folder}' -name '*.tex' | {edit}", f"cd src && grep -rl x '{folder}' --include=*.tex | {edit}",
+            f"sed -i s/a/b/ $(find '{folder}' -name '*.tex')", f"python3 fix.py --dir '{folder}' --ext .tex",
+            f"while read f; do sed -i s/a/b/ $f; done < <(find '{folder}' -name '*.tex')",
+            f"git -C '{folder}' checkout . && cat '{folder}/main.tex'", f"python3 fix.py; cat '{folder}/main.tex'",
+            f"cp -r src '{folder}' && cat '{folder}/main.tex'", f"cp -r src '{folder}/new' && ls src/a.tex",
+            f"git --git-dir=.git --work-tree='{folder}' checkout -f && cat '{folder}/main.tex'",
+            f"GIT_WORK_TREE='{folder}' git checkout -f && cat '{folder}/main.tex'",
+            f"tar xf a.tar -C '{folder.parent}' -C '{folder.name}' && cat '{folder}/main.tex'",
+            f"mv '{folder}' '{self.base}/old'; ls src/a.tex", f"cd .. && git pull; cat '{folder}/main.tex'; {edit}",
+        ):
+            self.assertEqual(run(cmd), 2, cmd)
+        for cmd in (
+            f"find '{folder}' -name '*.tex' | xargs wc -l", f"ls '{folder}'; sed -i s/a/b/ src/a.tex",
+            f"rsync -a --include='*.tex' '{folder}/' src/", f"cp -r '{folder}' copy && cat copy/main.tex",
+            # git and cp change files in their own folder only
+            f"git pull && cat '{folder}/main.tex'", f"git stash; diff src/a.tex '{folder}/main.tex'",
+            f"cp -r src copy; cat '{folder}/main.tex'",
+        ):
+            self.assertEqual(run(cmd), 0, cmd)
+        (self.base / ".git").mkdir()   # now one repository holds both folders
+        self.assertEqual(run(f"git pull && cat '{folder}/main.tex'"), 2)
+        self.assertEqual(run(f"git log && cat '{folder}/main.tex'"), 0)
+
+    def test_copying_out_of_a_linked_project_is_a_read(self):
+        def no_login(pid, folder):
+            raise cli.AuthExpired("HTTP 403")
+        self.on_refresh = no_login
+        folder = self.project("Paper")
+        for cmd, want in (
+                (f"cp main.tex '{self.base}/copy.tex'", 0), ("cp main.tex copy.tex", 2),
+                (f"cp -r . '{self.base}/backup' && ls main.tex", 0), ("cp -r . backup && ls main.tex", 2),
+                (f"rsync -a ./ '{self.base}/backup/' && ls main.tex", 0), ("rsync -a ../Other/ . && ls main.tex", 2),
+                (f"unzip -o a.zip -d '{self.base}/a' && diff '{self.base}/a/main.tex' main.tex", 0),
+                (f"tar -xf a.tar -C '{self.base}/a' && ls main.tex", 0), ("tar -xf a.tar && ls main.tex", 2)):
+            code, err = self.run_hook({"tool_name": "Bash", "cwd": str(folder), "tool_input": {"command": cmd}})
+            self.assertEqual(code, want, cmd)
+            self.assertIn("HTTP 403", err)
+            self.assertIn("Bash blocked" if want else "Bash allowed", err)
 
     def _target(self, name="My Paper"):
         folder = self.overleaf / name
@@ -158,6 +219,28 @@ class FailClosedResolutionTests(_HookHarness):
         self.assertEqual(code, 0)
         self.assertIn("Read allowed", err)
 
+    def test_a_folder_that_is_only_read_or_only_the_cwd_does_not_block(self):
+        self._no_auth()
+        folder = self._target().parent
+        out = self.base / "work"
+        out.mkdir()
+        (out / "notes.tex").write_text("x")
+
+        def run(cmd, cwd=folder):
+            return self.run_hook({"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": cmd}})
+        for cmd, cwd in (
+            (f"sed -i s/a/b/ '{out}/notes.tex'", folder), (f"cp main.tex '{out}/copy.tex'", folder),
+            (f"cp '{folder}/main.tex' copy.tex", out), (f"cd '{folder}' && cat main.tex > '{out}/copy.tex'", out),
+        ):
+            code, err = run(cmd, cwd)
+            self.assertEqual(code, 0, cmd)
+            self.assertIn("not logged in", err)
+        for cmd, cwd in (
+            ("cp main.tex copy.tex", folder), (f"mv main.tex '{out}/copy.tex'", folder), ("python3 fix.py --ext .tex", folder),
+            (f"cp notes.tex '{folder}/main.tex'", out), (f"cd '{folder}' && sed -i s/a/b/ main.tex", out),
+        ):
+            self.assertEqual(run(cmd, cwd)[0], 2, cmd)
+
     def test_ambiguous_name_blocks_with_candidates(self):
         self.index([
             {"id": PID, "name": "Paper", "trashed": False, "archived": False, "lastUpdated": "2026-10-01"},
@@ -189,14 +272,15 @@ class FailClosedResolutionTests(_HookHarness):
                    ts=time.time() - 3600)
         calls = []
 
-        def fake_refresh_records(strict=False, **kw):
-            calls.append(strict)
+        def fake_refresh_records(require_fresh=False):
+            calls.append(require_fresh)
             return [{"id": PID2, "name": "Brand New", "trashed": False, "archived": False}]
         orig = cli._refresh_projects_records
         cli._refresh_projects_records = fake_refresh_records
         try:
             f = self._target("Brand New")
-            code, err = self.run_hook({"tool_name": "Write", "tool_input": {"file_path": str(f)}})
+            with mock.patch.object(cli, "_linked_project_notes", return_value=[]):
+                code, err = self.run_hook({"tool_name": "Write", "tool_input": {"file_path": str(f)}})
         finally:
             cli._refresh_projects_records = orig
         self.assertEqual(code, 0, err)
@@ -204,7 +288,7 @@ class FailClosedResolutionTests(_HookHarness):
         self.assertEqual(self.refresh_calls[0][0], PID2)
 
     def test_network_failure_passes_through(self):
-        def blocked(force_refresh=False):
+        def blocked():
             raise RuntimeError(cli._SANDBOX_HINT)
         cli.get_session = blocked
         f = self._target()
@@ -320,14 +404,12 @@ class ShellAndPatchCoverageTests(_HookHarness):
             "*** Update File: old.tex\n*** Move to: renamed.tex\n@@\n-x\n+y\n"
             "*** End Patch\n"
         )
-        targets = cli._patch_paths(patch, folder)
+        call = {"tool_name": "apply_patch", "cwd": str(folder), "tool_input": {"command": patch}}
         self.assertEqual(
-            [p.relative_to(folder).as_posix() for p in targets],
+            [p.relative_to(folder).as_posix() for p in cli._hook_plan(call).paths],
             ["main.tex", "sections/new.tex", "old.tex", "renamed.tex"],
         )
-        code, _ = self.run_hook({
-            "tool_name": "apply_patch", "cwd": str(folder), "tool_input": {"command": patch},
-        })
+        code, _ = self.run_hook(call)
         self.assertEqual(code, 0)
         self.assertEqual([c[0] for c in self.refresh_calls], [PID])
 
@@ -347,6 +429,43 @@ class ShellAndPatchCoverageTests(_HookHarness):
         self.assertEqual(len(self.refresh_calls), 1)
 
 
+    def test_script_text_that_names_the_project_from_another_folder(self):
+        folder = self.project("Paper", files=("main.tex", "b.tex"))
+        self.on_refresh = lambda pid, f: (f / "main.tex").write_text("NEWER WEB CONTENT")
+        fix = f"s = open('{folder}/main.tex').read(); open('{folder}/main.tex', 'w').write(s.upper())"
+        for cmd in (
+            f"python3 - <<'E'\nimport glob\nfor p in glob.glob('{folder}/*.tex'): open(p, 'w')\nE",
+            f"python3 - <<'E'\nfor n in ('main', 'b'): open(f'{folder}/{{n}}.tex', 'w')\nE",
+            f"bash -c 'sed -i s/a/b/ \"$1\"' _ '{folder}/main.tex'",
+            f"cat > fix.py <<'E'\n{fix}\nE\npython3 fix.py", f'echo "{fix}" > fix.py; python3 ./fix.py',
+            f"cat > fix.sh <<'E'\ncd '{folder}'\nsed -i s/a/b/ main.tex\nE\nbash fix.sh",
+            # started by its own path
+            f"cat > fix.sh <<'E'\n#!/bin/bash -e\ncd '{folder}'\nsed -i s/a/b/ main.tex\nE\nchmod +x fix.sh && ./fix.sh",
+            f"cat > '{self.base}/fix.sh' <<'E'\ncp a.tex '{folder}/main.tex'\nE\nchmod +x '{self.base}/fix.sh'; '{self.base}/fix.sh'",
+            f"cat > fix.py <<'E'\n#!/usr/bin/env python3\n{fix}\nE\nchmod +x fix.py; ./fix.py",
+            f"echo \"cd '{folder}'\" > fix.sh; echo 'cp ../a.tex main.tex' >> fix.sh; timeout 9 ./fix.sh",
+            f"cat > fix.sh <<'E'\ncd '{folder}'\nE\nsource fix.sh; cp ../a.tex main.tex",
+            # written with tee, copied, read from standard input, imported
+            f"tee fix.py >/dev/null <<'E'\n{fix}\nE\npython3 fix.py",
+            f"cat > fix.py <<'E'\n{fix}\nE\ncp fix.py fix2.py && python3 fix2.py",
+            f"cat > fix.py <<'E'\n{fix}\nE\npython3 < fix.py", f"cat > fix.py <<'E'\n{fix}\nE\ncat fix.py | python3 -",
+            f"cat > fix.py <<'E'\n{fix}\nE\npython3 -m fix",
+            f"cat > fix.py <<'E'\n{fix}\nE\npython3 -c 'exec(open(\"fix.py\").read())'",
+        ):
+            (folder / "main.tex").write_text("OLD")
+            code, err = self.run_hook({"tool_name": "Bash", "cwd": str(self.base), "tool_input": {"command": cmd}})
+            self.assertEqual((code, len(self.refresh_calls)), (2, 1), cmd)
+            self.assertIn("pulled into main.tex", err)
+            self.refresh_calls.clear()
+
+    def test_a_script_that_is_only_written_touches_nothing(self):
+        folder = self.project("Paper")
+        cmd = f"cat > count.py <<'E'\nprint(len(open('{folder}/main.tex').read()))\nE"
+        self.assertEqual(self.run_hook({
+            "tool_name": "Bash", "cwd": str(self.base), "tool_input": {"command": cmd}})[0], 0)
+        self.assertEqual(self.refresh_calls, [])
+
+
 class ShellCdExpansionTests(_HookHarness):
     """`cd "$HOME/..."`, `cd ${HOME}/...`, `cd ~/A\\ B`, PowerShell $env:."""
 
@@ -364,8 +483,8 @@ class ShellCdExpansionTests(_HookHarness):
         super().tearDown()
 
     def targets(self, cmd, tool="Bash"):
-        kind, paths, _ = cli._hook_targets(
-            {"tool_name": tool, "cwd": str(self.cwd), "tool_input": {"command": cmd}})
+        kind, paths, _ = cli._hook_plan(
+            {"tool_name": tool, "cwd": str(self.cwd), "tool_input": {"command": cmd}})[:3]
         return kind, {pathlib.Path(p) for p in paths}
 
     def test_cd_targets_expand_like_the_shell(self):
@@ -391,6 +510,25 @@ class ShellCdExpansionTests(_HookHarness):
         self.assertEqual(list(self.cwd.iterdir()), [])
 
 
+class GitCommandTests(_HookHarness):
+    def kind(self, git):
+        return cli._hook_plan({"tool_name": "Bash", "cwd": str(self.folder), "tool_input": {
+            "command": f"git {git} && latexmk main.tex"}}).kind
+
+    def test_a_dot_in_a_name_does_not_make_git_harmless(self):
+        self.folder = self.project("Paper", files=("main.tex", "parts.d/a.tex"))
+        for git in (
+            "checkout .", "restore .", "checkout -- .", "checkout v1.0", "checkout v1.0 -- .", "switch v1.0",
+            "reset --hard v1.0", "merge draft-2.1", "rebase v1.0", "cherry-pick v1.0..v1.2", "apply /tmp/fix.patch",
+            "am /tmp/0001-x.patch", "restore parts.d", "checkout -- parts.d",
+        ):
+            self.assertEqual(self.kind(git), "write", git)
+        for git in (
+            "checkout -- fig.pdf", "checkout HEAD~1 -- fig.pdf", "restore fig.pdf", "mv a.pdf b.pdf", "tag v1.0",
+        ):
+            self.assertEqual(self.kind(git), "read", git)
+
+
 class ReadOnlyClassifierTests(unittest.TestCase):
     def test_read_only(self):
         for cmd in (
@@ -398,7 +536,7 @@ class ReadOnlyClassifierTests(unittest.TestCase):
             "wc -l *.tex", "rg cite refs.bib", "git diff main.tex", "latexmk -pdf main.tex",
             "head main.tex > /dev/null", "Get-Content main.tex",
         ):
-            self.assertTrue(cli._is_read_only_command(cmd), cmd)
+            self.assertTrue(_is_read_only(cmd), cmd)
 
     def test_writes_found_in_round_two(self):
         for cmd in (
@@ -407,8 +545,8 @@ class ReadOnlyClassifierTests(unittest.TestCase):
             "find . -fls main.tex", "awk '{print > FILENAME}' main.tex",
             "awk '{print $0 > \"out.tex\"}' main.tex",
         ):
-            self.assertFalse(cli._is_read_only_command(cmd), cmd)
-        self.assertTrue(cli._is_read_only_command("awk '$1 > 5 {print}' main.tex"))
+            self.assertFalse(_is_read_only(cmd), cmd)
+        self.assertTrue(_is_read_only("awk '$1 > 5 {print}' main.tex"))
 
     def test_writes(self):
         for cmd in (
@@ -418,21 +556,99 @@ class ReadOnlyClassifierTests(unittest.TestCase):
             "find . -name '*.tex' -exec sed -i s/a/b/ {} +", "git checkout main.tex",
             "Set-Content main.tex x",
         ):
-            self.assertFalse(cli._is_read_only_command(cmd), cmd)
+            self.assertFalse(_is_read_only(cmd), cmd)
+
+    def test_a_powershell_property_is_not_a_file_extension(self):
+        for cmd in (
+            "Get-ChildItem *.tex | % { (gc $_.FullName) -replace 'a','b' | Set-Content $_.FullName }",
+            "foreach ($f in Get-ChildItem *.tex) { Set-Content -Path $f.FullName -Value 'x' }",
+            "$f = Get-Item main.tex; Remove-Item $f.FullName", "$f = Get-Item main.tex; Copy-Item n.txt $f.FullName",
+            "$f = Get-ChildItem *.tex; 'x' | Out-File $f[0].FullName", "Set-Content (Get-Item main.tex).FullName x",
+            "Get-ChildItem *.tex | % { Set-Content $_.FullName.Trim() x }",
+        ):
+            self.assertFalse(_is_read_only(cmd, "PowerShell"), cmd)
+        for cmd in (
+            "(gc main.tex -Raw).Replace('a','b')", "(gc main.tex)[0..20].Trim()", "Get-ChildItem *.tex | % { $_.Length }",
+            "Get-ChildItem *.tex | % { gc $_.FullName | Set-Content \"$($_.BaseName).txt\" }",
+        ):
+            self.assertTrue(_is_read_only(cmd, "PowerShell"), cmd)
+
+    def test_edits_that_do_not_name_the_text_are_not_edits_in_place(self):
+        # Once the file has changed, line 4 is another line, and there can be
+        # new text between two marks.
+        for command, in_place in (
+                ("sed -i '' 4d a.tex", False), ("sed -i 's/x/y/;$d' a.tex", False),
+                ("sed -i -e s/x/y/ -e '2,5s/a/b/' a.tex", False), ("sed -i '/x/,+3d' a.tex", False),
+                ("n=7; sed -i \"${n}d\" a.tex", False), ("perl -i -ne 'print unless $.==4' a.tex", False),
+                ("perl -i -ne 'print unless 3..5' a.tex", False), ("awk -i inplace 'NR!=4' a.tex", False),
+                ("sed -i 's/x{2,3}, 4/$5/g' a.tex", True), ("sed -i '/x/d' a.tex", True),
+                ("sed -i '$a text' a.tex", True), ("perl -pi -e 's/1/2/' a.tex", True),
+                ("awk -i inplace '{sub(/1/, 2); print}' a.tex", True),
+                ("sed -i '/x/,/y/d' a.tex", False), ("sed -i -e s/x/y/ -e '/begin{x}/,/end{x}/c\\\nnew' a.tex", False),
+                ("sed -i '/x/,/y/{//!d;}' a.tex", False), ("sed -i '/x/{n;d;}' a.tex", False),
+                ("sed -i '/x/,/y/s/a/b/' a.tex", True), ("sed -i 's/n;d/x/;s/x,y/d/' a.tex", True),
+                ("L=3; sed -i \"$((L+1)),$((L+2))d\" a.tex", False), ("sed -i \"$(grep -n x b | cut -d: -f1)d\" a.tex", False),
+                ("sed -i \"s/$OLD/$NEW/\" a.tex", True), ("sed -i -f fix.sed a.tex", False),
+                ("perl -0pi -e 's/begin\\{x\\}.*?end\\{x\\}/new/s' a.tex", False),
+                ("perl -i -0777 -pe 's/x[^}]*y/new/g' a.tex", False), ("perl -0777 -pi -e 's/x[\\s\\S]*?y/z/' a.tex", False),
+                ("perl -pi -e 'BEGIN { undef $/ } s{x.+?y}{z}gs' a.tex", False),
+                ("perl -0777 -pi -e 's/\\\\section\\{x\\}\\n/new/s' a.tex", True), ("perl -0pi -e 's/x.*/y/' a.tex", True),
+                ("perl -pi -e 's/x[^}]*y/new/' a.tex", True), ("perl -i -ne 'print unless /x/../y/' a.tex", False),
+                ("perl -pi -e 's/figs/../figs/' a.tex", True),
+                ("awk -i inplace '/x/,/y/ {next} 1' a.tex", False),
+                # other delimiters, and the next line
+                ("sed -i '\\|x|,\\|y|d' a.tex", False), ("sed -i '\\#x#,\\#y#{//!d;}' a.tex", False),
+                ("sed -i '\\|x|d' a.tex", True), ("sed -i '\\|x|s|a|b|' a.tex", True),
+                ("sed -i '/x/{n;s/.*/new/;}' a.tex", False), ("sed -i -e '/x/{n' -e 'd;}' a.tex", False),
+                ("sed -i '/x/{N;N;s/\\n.*//;}' a.tex", False), ("sed -i '/x/,/y/s/.*//' a.tex", False),
+                ("sed -i '/x/{n;s/a/b/;}' a.tex", True), ("sed -i '/x$/{N;s/\\n/ /;}' a.tex", True),
+                # the text that stays
+                ("sed -i '/x/!d' a.tex", False), ("sed -n -i '/x/p' a.tex", False), ("sed -i '/x/q' a.tex", False),
+                ("sed -i '/x/!s/a/b/' a.tex", True), ("sed -i 's/a/quit/' a.tex", True),
+                ("perl -ni -e 'print if /x/' a.tex", False), ("perl -ni -e 'print unless $skip' a.tex", False),
+                ("perl -ni -e 'print unless /x/' a.tex", True), ("perl -pi -e 's/print if/x/' a.tex", True),
+                # a letter or a number in the text is no command
+                ("sed -i 's/\\\\hat{q}/\\\\hat{Q}/g' a.tex", True), ("sed -i 's|x_{n}|x_{d}|g; s|a.*|b|' a.tex", True),
+                ("sed -i 's/{3cm}/{q}/;/x/s/a/c/' a.tex", True), ("sed -i '/x/{n;s/a/{c}/;}' a.tex", True),
+                ("sed -i 's/{q}/{n}/;/x/q' a.tex", False), ("sed -i 's/a\\/{q}/b/;/x/{n;d;}' a.tex", False),
+                ("sed -i 's/{n}/b/;4d' a.tex", False), ("sed -i '/s;/{n;s/a.*/{b}/;}' a.tex", False),
+                # a wildcard that goes on to the next line
+                ("sed -i -z 's/x.*y/z/' a.tex", False), ("sed -Ezi 's/x[^}]*y/z/' a.tex", False),
+                ("sed -i -z 's/x\\ny/z/' a.tex", True),
+                ("perl -0pi -e 's/x(.|\\n)*?y/z/' a.tex", False), ("perl -0pi -e 's/x\\n(?:.*\\n)*?y/z/' a.tex", False),
+                ("perl -0777 -pi -e 's/x[\\w\\W]*?y/z/' a.tex", False), ("perl -0pi -e 's~x.+?y~z~sg' a.tex", False),
+                ("perl -0pi -e '$_ =~s/x.*/y/;s/a/b/' a.tex", True),
+                ("ruby -0777 -i -pe '$_.gsub!(/x.*?y/m, \"z\")' a.tex", False),
+                ("ruby -0777 -i -pe '$_.gsub!(/x.*/, \"z\")' a.tex", True),
+                ("awk -i inplace -v RS='^$' '{sub(/x.*y/, \"z\"); print}' a.tex", False)):
+            with self.subTest(command=command):
+                plan = cli._hook_plan({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": os.sep})
+                self.assertEqual((plan.kind, plan.in_place, plan.by_line), ("write", in_place, True))
+
+    def test_what_prints_the_whole_file(self):
+        for command, all_of_it in (
+                ("cat a.tex", True), ("sed -n '1,200p' a.tex", True), ("cat a.tex | nl", True),
+                ("head -400 a.tex", True), ("head -n -5 a.tex", True), ("tail -n +100 a.tex", True),
+                ("cat a.tex; grep x a.tex", True), ("grep x a.tex; cat a.tex", True),
+                ("grep -n x a.tex", False), ("cat a.tex | grep x", False), ("cat a.tex | head", False),
+                ("head -20 a.tex", False), ("head -n 20 a.tex", False), ("tail -n -5 a.tex", False)):
+            with self.subTest(command=command):
+                plan = cli._hook_plan({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": os.sep})
+                self.assertEqual((len(plan.shown), len(plan.glimpsed)), (1, 0) if all_of_it else (0, 1))
 
     def test_fd_numbered_and_combined_redirects_are_writes(self):
         for cmd in (
             "echo x 1>main.tex", "echo x 2>main.tex", "echo x &>main.tex", "echo x &>>main.tex",
             "echo x >&main.tex", "echo x >|main.tex", "echo x 1>'/a b/main.tex'",
         ):
-            self.assertFalse(cli._is_read_only_command(cmd), cmd)
+            self.assertFalse(_is_read_only(cmd), cmd)
 
     def test_fd_duplication_stays_a_read(self):
         for cmd in (
             "cat main.tex 2>&1", "cat main.tex >&2", "cat main.tex 1>&2", "cat main.tex >&-",
             "grep x main.tex 2>/dev/null",
         ):
-            self.assertTrue(cli._is_read_only_command(cmd), cmd)
+            self.assertTrue(_is_read_only(cmd), cmd)
 
     def test_output_options_of_read_only_programs_are_writes(self):
         for cmd in (
@@ -440,13 +656,13 @@ class ReadOnlyClassifierTests(unittest.TestCase):
             "uniq a.tex main.tex", "git diff --output=main.tex", "git diff --output main.tex",
             "sed 's/a/b/w main.tex' a.tex", "sed -n '/x/w out.tex' main.tex",
         ):
-            self.assertFalse(cli._is_read_only_command(cmd), cmd)
+            self.assertFalse(_is_read_only(cmd), cmd)
         for cmd in (
             "sort -u -k2 refs.bib", "uniq -c main.tex", "uniq -f 2 main.tex",
             "uniq main.tex 2>/dev/null", "uniq main.tex > /tmp/out.txt",
             "sed -n '/draw/p' main.tex", "sed -n 's/a/b/p' main.tex",
         ):
-            self.assertTrue(cli._is_read_only_command(cmd), cmd)
+            self.assertTrue(_is_read_only(cmd), cmd)
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +756,46 @@ class WriteGuardTests(_HookHarness):
         self.assertEqual(code, 2)
         self.assertIn("intro.tex", err)
 
+    def test_whole_file_write_after_another_calls_pull_blocks_in_every_shell_form(self):
+        folder = self.project("Paper")
+        write = "cat > main.tex <<'X'\nold text\nX"
+        for command, cwd in (
+            (write, folder), (write + "\npython3 check.py", folder),
+            (f'cd "{folder}" && {write}', self.base),
+            (f'P="{folder}"; ' + write.replace("main.tex", '"$P/main.tex"'), self.base),
+        ):
+            cli._note_pulled(PID, ["main.tex"])
+            code, err = self.run_hook({"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": command}})
+            self.assertEqual(code, 2, command)
+            self.assertIn("pulled into main.tex", err)
+
+    def test_a_new_web_file_that_another_program_would_write_over(self):
+        folder = self.project("Paper")
+        (self.base / "new.tex").write_text("x")
+        for cmd in (f"tar xzf a.tgz -C '{folder}' new.tex",
+                    f"python3 -c \"import shutil; shutil.copy('new.tex', '{folder}')\""):
+            self._web_edit("new.tex")
+            code, err = self.run_hook({"tool_name": "Bash", "cwd": str(self.base), "tool_input": {"command": cmd}})
+            self.assertEqual(code, 2, cmd)
+            self.assertIn("pulled into new.tex", err)
+            (folder / "new.tex").unlink()
+
+    def test_script_text_with_one_project_file_guards_only_that_file(self):
+        folder = self.project("Paper", files=("main.tex", "b.tex"))
+        self.on_refresh = lambda pid, f: (f / "b.tex").write_text("NEWER WEB CONTENT")
+        (self.base / "notes.tex").write_text("x")
+        cmd = f"python3 -c \"open('{folder}/main.tex', 'w').write(open('notes.tex').read())\""
+        self.assertEqual(self.run_hook({
+            "tool_name": "Bash", "cwd": str(self.base), "tool_input": {"command": cmd}})[0], 0)
+        self.assertEqual(len(self.refresh_calls), 1)
+
+    def test_cd_and_a_named_target_guard_only_that_file(self):
+        folder = self.project("Paper", files=("main.tex", "intro.tex"))
+        self._web_edit("intro.tex")
+        code, err = self.run_hook({"tool_name": "Bash", "cwd": str(self.base), "tool_input": {
+            "command": f'cd "{folder}" && sed -i s/a/b/ main.tex'}})
+        self.assertEqual(code, 0, err)
+
     def test_write_blocked_when_target_was_protected(self):
         # Local save seconds ago + a pending web change: the refresh leaves
         # the file alone (protect window), so the write must not proceed.
@@ -625,7 +881,7 @@ class WriteGuardTests(_HookHarness):
         _, err = self.run_hook({"tool_name": "Write", "tool_input": {"file_path": str(folder / "old.tex")}})
         self.assertIn("deleting it is allowed", err)
         _, err = self.run_hook({"tool_name": "Write", "tool_input": {"file_path": str(folder / "gone.tex")}})
-        self.assertIn("Deleting the outdated local gone.tex is allowed", err)
+        self.assertIn("Before deleting the outdated local gone.tex (allowed)", err)
 
     # -- the same guards when the Dropbox root is reached through a symlink
     #    (~/Dropbox -> ~/Library/CloudStorage/Dropbox on macOS). The resolver
@@ -680,7 +936,7 @@ class CredentialHygieneTests(unittest.TestCase):
     def test_get_session_error_uses_recovery_text(self):
         orig = (cli._load_cache, cli._resolve_cookies)
         cli._load_cache = lambda: None
-        cli._resolve_cookies = lambda interactive=False, **kw: None
+        cli._resolve_cookies = lambda: None
         try:
             with self.assertRaises(cli.AuthExpired) as cm:
                 cli.get_session()
@@ -689,10 +945,10 @@ class CredentialHygieneTests(unittest.TestCase):
         self.assertIn(cli._AUTH_RECOVERY, str(cm.exception))
 
     def test_cli_source_has_no_agent_paste_instructions(self):
-        src = (ROOT / "src" / "overleaf_sync_now" / "cli.py").read_text()
+        src = (ROOT / "src" / "overleaf_sync_now" / "cli.py").read_text(encoding="utf-8")
         self.assertNotIn("Ask the user: 'Paste", src)
         self.assertNotIn('save-cookie \\"<', src)
-        skill = (ROOT / "src" / "overleaf_sync_now" / "SKILL.md").read_text()
+        skill = (ROOT / "src" / "overleaf_sync_now" / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotIn('save-cookie "<value>"', skill)
 
     def test_local_permission_error_is_not_a_sandbox_block(self):
@@ -780,10 +1036,6 @@ class SetupNoPrefixTests(unittest.TestCase):
         self.assertNotIn("Open https://www.overleaf.com in Chrome", out.getvalue())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ---------------------------------------------------------------------------
 # numbered duplicate folders, Unicode normalisation, and the opt-out
 # ---------------------------------------------------------------------------
@@ -825,7 +1077,7 @@ class NumberedAndIgnoreHookTests(_HookHarness):
         folder.mkdir()
         code, err = self._write(folder)
         self.assertEqual(code, 2)
-        self.assertIn("numbered duplicate of 'Chapter'", err)
+        self.assertIn('numbered duplicate of "Chapter"', err)
         self.assertIn(PID, err)
         self.assertIn("overleaf-sync-now link", err)
         self.assertFalse((folder / cli.PROJECT_MARKER).exists())
@@ -885,7 +1137,7 @@ class NumberedAndIgnoreHookTests(_HookHarness):
         self.index([{"id": PID, "name": "Problem Set"}], ts=time.time() - 3600)
         fresh = [{"id": PID, "name": "Problem Set"}, {"id": PID2, "name": "Problem Set 5"}]
         orig = cli._refresh_projects_records
-        cli._refresh_projects_records = lambda strict=False, **kw: fresh
+        cli._refresh_projects_records = lambda require_fresh=False: fresh
         try:
             folder = self.overleaf / "Problem Set 5"
             folder.mkdir()
@@ -900,7 +1152,7 @@ class NumberedAndIgnoreHookTests(_HookHarness):
         # not turn into "no project is named X" (and the opt-out advice).
         self.index([{"id": PID, "name": "Other"}], ts=time.time() - 3600)
 
-        def offline(strict=False, **kw):
+        def offline(require_fresh=False):
             raise cli.NetworkUnavailable(cli._OFFLINE_HINT.format(detail="Connection refused"))
         orig = cli._refresh_projects_records
         cli._refresh_projects_records = offline
@@ -946,6 +1198,20 @@ class NumberedAndIgnoreHookTests(_HookHarness):
         finally:
             cli.resolve_project = orig
 
+    def test_internal_error_blocks_a_write_into_a_folder_that_is_only_named(self):
+        def crash(*a, **k):
+            raise KeyError("bug")
+        folder = self.project("Paper")
+        with mock.patch.object(cli, "_hook_refresh", crash):
+            for cmd, want in (
+                (f"cd '{folder}' && python3 fix.py --ext .tex", 2),
+                (f"find '{folder}' -name '*.tex' -exec sed -i s/a/b/ {{}} +", 2),
+                (f"grep -rh cite '{folder}' --include='*.tex' > cites.tex", 0),
+            ):
+                code, err = self.run_hook({"tool_name": "Bash", "cwd": str(self.base), "tool_input": {"command": cmd}})
+                self.assertEqual(code, want, cmd)
+                self.assertIn("internal error in the hook", err)
+
     def test_no_match_message_mentions_the_opt_out(self):
         self.index([{"id": PID, "name": "Other"}])
         folder = self.overleaf / "Notes"
@@ -959,7 +1225,7 @@ class NumberedAndIgnoreHookTests(_HookHarness):
 # the wrong-project warning reaches the hook's JSON note (0.5.1)
 # ---------------------------------------------------------------------------
 class FingerprintNoteTests(_HookHarness):
-    """The Layer 6b WARN used to go only to stderr, which both clients drop
+    """The wrong-project WARN used to go only to stderr, which both clients drop
     when the hook exits 0. It now rides in the JSON note whenever a refresh
     pulls or bootstraps, and stays out of no-change probes."""
 
@@ -967,7 +1233,7 @@ class FingerprintNoteTests(_HookHarness):
         super().setUp()
         cli.refresh_project = self._orig["refresh_project"]
         self._orig_download = cli.download_zip
-        cli.get_session = lambda force_refresh=False: None
+        cli.get_session = lambda: None
         self.folder = self.project("My Paper")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:
@@ -1012,7 +1278,7 @@ class FingerprintNoteTests(_HookHarness):
         self.assertIsNone(self._note())
 
     def test_manual_sync_still_prints_the_warning_when_unchanged(self):
-        cli.VERSIONS_FILE.write_text(json.dumps({PID: 10}))
+        cli._record_version(PID, 10, time.time())
         sys.stderr = err = io.StringIO()
         sys.stdout = out = io.StringIO()
         try:
@@ -1021,3 +1287,7 @@ class FingerprintNoteTests(_HookHarness):
             sys.stderr, sys.stdout = self._stderr, self._stdout
         self.assertIn("no_change", out.getvalue())
         self.assertIn("may point to the wrong project", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
