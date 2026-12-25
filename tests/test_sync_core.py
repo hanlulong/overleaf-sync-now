@@ -1785,6 +1785,7 @@ class OverwrittenWebEditTests(SimTest):
         # The download was made before it and says nothing about it.
         self.ol.web_append("b.tex", "WEB")
         self.append("b.tex", "WEB")
+        self.later(400)     # an entry of its own in the history
         self.upload_during_the_download(before=False)
         code, said = self.hook("Edit", "main.tex")
         self.assertEqual((code, self.ol.downloads), (2, 2))
@@ -1804,7 +1805,8 @@ class OverwrittenWebEditTests(SimTest):
         self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
         self.assertEqual((answers, self.version()), ([], self.ol.version - 1))
 
-    def test_a_replaced_save_that_arrives_late_is_not_pulled(self):
+    def replaced_by_a_pull(self):
+        """The agent's save is still on its way when a pull replaces it here."""
         self.later(1)
         self.ol.web("main.tex", self.WEB)
         self.save("main.tex", self.MINE)
@@ -1812,13 +1814,33 @@ class OverwrittenWebEditTests(SimTest):
         self.assertIn("changed on both sides", self.hook("Read", "main.tex")[1])
         self.assertEqual(self.read("main.tex"), self.WEB)
         self.later(5)
+
+    def test_a_replaced_save_that_arrives_late_is_not_pulled(self):
+        self.replaced_by_a_pull()
         self.ol.upload("main.tex", self.MINE)       # only now
-        self.later(5)
-        self.hook("Read", "b.tex")
-        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(40)
+        self.assertEqual(self.hook("Read", "b.tex"), (0, ""))
+        self.assertEqual((self.version(), self.read("main.tex")), (self.ol.version, self.WEB))
         self.dropbox("main.tex")                    # the pulled copy
         self.assertEqual(self.later_checks("main.tex", "b.tex"), "")
         self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (self.WEB, self.WEB))
+
+    def test_a_replaced_save_that_arrives_late_and_is_edited_on_the_web(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+        self.assertIn("goes on", self.read("main.tex"))
+
+    def test_a_replaced_save_that_was_put_back_on_purpose(self):
+        self.replaced_by_a_pull()
+        self.save("main.tex", self.MINE)
+        self.later(8)
+        self.dropbox("main.tex")
+        self.assertEqual(self.later_checks("main.tex"), "")
+        self.assertEqual(self.read("main.tex"), self.MINE)
 
     def test_a_pulled_copy_that_arrives_late_does_not_undo_newer_web_edits(self):
         self.later(100)
@@ -1837,11 +1859,7 @@ class OverwrittenWebEditTests(SimTest):
         self.assertTrue(self.read("main.tex") == more or '"Typed after the pull."' in said, said)
 
     def test_a_save_from_our_other_computer_after_such_a_pull_is_pulled(self):
-        self.later(1)
-        self.ol.web("main.tex", self.WEB)
-        self.save("main.tex", self.MINE)
-        self.later(40)
-        self.hook("Read", "main.tex")
+        self.replaced_by_a_pull()
         self.later(400)
         self.ol.upload("main.tex", self.WEB + "From the laptop.\n")
         self.later(400)
