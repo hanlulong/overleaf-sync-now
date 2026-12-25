@@ -32,7 +32,7 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   tool was downloading the project; when a pull had replaced a local save that
   Dropbox then still uploaded, which was pulled again as if it came from another
   computer; and when more than about 25 newer entries were in the history by the
-  time of the next check. This costs one more short request after some pulls.
+  time of the next check. This costs one or two more short requests after some pulls.
 
 ### Changed
 
