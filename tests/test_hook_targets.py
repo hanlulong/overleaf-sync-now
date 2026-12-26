@@ -1453,7 +1453,8 @@ class ScriptShapeTests(unittest.TestCase):
         body = "".join(f"def f{i}(x):\n    return dict(a=x, b='text {i}')\n" for i in range(700))
         scripts = {"s.py": "from u import f1\n" + body + "open('@P/main.tex', 'w')\n", "u.py": body, "run.sh": "".join(f"python3 s.py {i}\n" for i in range(200))}
         blanks = {"Makefile": "all:\n\techo x\nabc" + " " * 40_000 + "x\n", "x.py": "from " + "." * 8000 + "\nopen('@P/main.tex')\n"}
-        for command, files in (("bash run.sh", scripts), ("make; python3 x.py", blanks)):
+        quotes = {"y.py": "x = open('@P/main.tex').read()\n" + ("y = x.replace(\"" + "\\\"" * 1000 + "\n") * 140}
+        for command, files in (("bash run.sh", scripts), ("make; python3 x.py", blanks), ("python3 y.py", quotes)):
             with self.subTest(command=command):
                 start = time.perf_counter()
                 self.look(command, files)

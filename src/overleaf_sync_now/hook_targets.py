@@ -1100,6 +1100,7 @@ _CODE_BUILDS_RE = re.compile(
     r"|shell|sh|glob\w{0,3}|copy\w{0,8}|move|rename|source|import_module|json\w{0,4}|yaml)\b|\\input|\W\.(?:%s)\b" % "|".join(LATEX_EXTS))
 _CODE_BELOW_RE = re.compile(r"[\"'`][$#]?\{[^{}\n]{1,80}\}/([^\"'`{}\n]{1,200})(?=([\"'`]|/[$#]?\{))")
 _CODE_START_RE = re.compile(r"[$#]?\{[^{}\s]{1,80}\}/")
+_CODE_ROOT_RE = re.compile(r"(?:[$#]?\{[^{}\n]{1,80}\}|\$\w+|`\w+'|%s)/")   # f"{PAPER}/a.tex", "$paper/a.tex"
 _CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
 _AWK_STRING_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?')
 _AWK_PATTERN_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?|/(?:\\.|[^/\\\n])+/')
@@ -1511,15 +1512,21 @@ class _Command:
             values = []
             for value in (v for w in words[2:] for v in self.values(w)):
                 if _is_pattern(value):
-                    for folder in self.dirs:
-                        found, known = self.glob(value, [folder], names=True)
-                        values += found + ([] if known else [_UNKNOWN])
-                        if self.may_fill(value):   # `python3 gen.py; for f in out/*; do cp $f PROJ; done`
-                            self.filled.update((p, value) for f in found for p in self.places(f, [folder]))
+                    values += self.hits(value)
                 else:
                     values.append(_plain(value))
                     self.name([value])
         self.set(words[0].literal, values)
+
+    def hits(self, value):
+        """The names that a wildcard in a list stands for: `for f in *.tex`, `F=(*.tex)`."""
+        values = []
+        for folder in self.dirs:
+            found, known = self.glob(value, [folder], names=True)
+            values += found + ([] if known else [_UNKNOWN])
+            if self.may_fill(value):   # `python3 gen.py; for f in out/*; do cp $f PROJ; done`
+                self.filled.update((p, value) for f in found for p in self.places(f, [folder]))
+        return values
 
     # variables
 
@@ -1538,7 +1545,9 @@ class _Command:
             self.lists.add(m.group(1))
         else:
             values = self.values(rest)
-        self.set(m.group(1), [_plain(v) for v in values] + ([_UNKNOWN] if m.group(2) else []))
+        # "${F[@]}" after `F=(*.tex)` is the names, not the wildcard.
+        found = [n for v in values for n in (self.hits(v) if m.group(1) in self.lists and _is_pattern(v) and _ext_kind(v) != "other" else [_plain(v)])]
+        self.set(m.group(1), found + ([_UNKNOWN] if m.group(2) else []))
         return values
 
     def ps_assign(self, segment, words):
@@ -2349,6 +2358,10 @@ class _Command:
             paths, sure = self.locate(name, dirs)
             there = [p for p in paths if self.stat(p)]
             found.update(dict.fromkeys(there))
+            root = _CODE_ROOT_RE.match(_plain(name))
+            if root:   # f"{PAPER}/numbers.tex" besides f"{PAPER}/tables/{n}.tex"
+                rest = _plain(name)[root.end():].translate(_QUOTED)
+                found.update(dict.fromkeys(p for p in self.locate(rest, dirs)[0] if self.stat(p)))
             if not there and re.match(r"[/~]|[A-Za-z]:", name):
                 self.new_file(paths)
             known = known and sure and bool(there)
@@ -2365,6 +2378,9 @@ class _Command:
                 found.update(dict.fromkeys(there))
                 if known and there:
                     self.in_each(word, named, found)
+        if not known:   # save(PAPER, "numbers", text)
+            found.update(dict.fromkeys(d / f"{s}.tex" for d in dict.fromkeys(dirs) for s in strings
+                                       if f"{s}.tex".lower() in self.listing(d)))
         if known and found:   # a script that names no LaTeX file may write any
             folders = [*into, *(d for d in within if d not in given), *here, *filled]
             known = self.in_folders(folders, copies, landed, found)
@@ -2976,7 +2992,7 @@ class _Command:
         """Whether a copied folder has LaTeX files in it, or may have."""
         kind = _ext_kind(source)
         if _is_pattern(source) and not self.exists(source):
-            return kind != "other"
+            return kind not in ("other", "latex")   # `mv out/*.tex PROJ` moves files
         found = [p for p in self.places(source) if self.stat(p)] if _UNKNOWN not in source else []
         if not found:   # made by the same command, or unknown
             return kind in ("none", "open")
@@ -3372,12 +3388,14 @@ def _moves_files(text):
     """Whether Python code calls replace() with one argument: Path.replace(), not str.replace()."""
     for m in itertools.islice(re.finditer(r"\.replace\(", text), 200):
         depth = 1
-        for token in _CODE_TOKEN_RE.finditer(text, m.end(), m.end() + _MAX_PATH):
+        for token in _CODE_TOKEN_RE.finditer(text, m.end(), m.end() + 1000):
             depth += bool(token.group(2)) - bool(token.group(3))
             if not depth:
                 return True
             if depth == 1 and token.group(4):
                 break
+        else:
+            return True   # too long to say
     return False
 
 

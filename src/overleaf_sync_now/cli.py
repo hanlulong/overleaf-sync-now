@@ -6035,6 +6035,9 @@ def _guard_write(key, entry, plan, data, report, before, reader):
     tool = data.get("tool_name") or "tool"
     names = _overleaf_names(key, folder, targets, report)
     wanted = _wanted(entry)
+    if wanted and report.get("written"):   # `cp out/*.tex PROJ` replaces a file that has just come, too
+        now_there = map(_real_path, _hook_plan(data).written)
+        wanted |= set(_overleaf_names(key, folder, now_there, report).values()) - {None}
     blocks = []
 
     # Guard 1: a file this call is about to modify was rewritten since the
