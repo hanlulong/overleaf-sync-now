@@ -2088,7 +2088,7 @@ class _Command:
                 paths = [*paths, *self.beside.get(text, ())]
             else:
                 paths, sure = self.code(text, dirs, given)
-                self.builds = self.builds or inline and not sure and bool(paths) and any(
+                self.builds = self.builds or inline and not sure and any(
                     _CODE_HOLE_RE.search(m.group()) for m in _CODE_NAME_RE.finditer(text))
             found, known, exact = found + paths, known and sure, exact and sure
             self.derived.update(paths if text is stored else ())
@@ -3584,7 +3584,7 @@ def _shell_plan(tool, cmd, cwd):
         here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents and not command.is_dir(a) for a in areas)
     folders = tuple((p, may_write or command.anywhere) for p, may_write in command.folders.items())
     filled = {command.plain_path(a if command.is_dir(a) else a.parent) for a in command.areas}
-    command.unseen = command.unseen or command.builds and command.whole
+    command.unseen = command.unseen or command.builds and command.whole and bool(command.direct)
     shown = command.shown.items()
     return HookPlan(kind, list(command.paths), cwd, folders=folders,
                     whole=kind == "write" and command.whole, shown=tuple(p for p, all_of_it in shown if all_of_it),
