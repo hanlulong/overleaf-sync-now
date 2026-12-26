@@ -69,7 +69,8 @@ _SHELL_TOOLS = ("Bash", "PowerShell")
 #   into      with `unseen`: ((folder, whether it may write every file in it), ...), the
 #             folders that the command and its scripts write to. Empty when one of them
 #             does not say where, or goes through LaTeX files
-#   direct    the files in `written` that the command itself writes, not a script
+#   direct    the files in `written` that the command itself writes, not a script. Empty
+#             when a script may write LaTeX files anywhere, as well
 HookPlan = namedtuple("HookPlan", "kind paths cwd folders whole shown in_place written glimpsed by_line anywhere here unseen derived into direct",
                       defaults=((), False, (), False, (), (), False, True, True, False, (), (), ()))
 _NOT_OURS = HookPlan(None, [], None)
@@ -1076,6 +1077,7 @@ _CODE_LISTS_RE = re.compile(
     # R: `list.files(".", pattern = "[.]tex$")`, but not one for "[.]csv$"
     r"|\blist\.(?:files|dirs)\((?![^\n]{0,200}pattern(?![^\n]{0,100}(?:tex|bib)))|\bdir_ls\(|\bDir\.(?:children|each_child|entries)\b"
     r"|\bFile::Find\b|\bopendir\b")
+_CODE_ANY_RE = re.compile(r"\*\.(?:%s|\{[\w,]{0,40}\b(?:%s))\b" % (("|".join(LATEX_EXTS),) * 2), re.IGNORECASE)   # `sed -i s/a/b/ sections/*.tex`
 # Code that takes names from its standard input.
 _CODE_STDIN_RE = re.compile(r"\bstdin\b|\bSTDIN\b|\$<|<>|readFileSync\(0|(?<![.\w])input\(")
 # Code that copies whole folders, and a shell command in code that may do so.
@@ -1090,6 +1092,10 @@ _CODE_INPUTS_RE = re.compile(r"(?:input|include(?!graphics)|subfile)[)|\w?:]{0,4
 _CODE_FINDS_RE = re.compile(   # not `print(re.findall(...))`
     r"(?<!print\(re\.)(?<!len\(re\.)\b(?:findall|finditer|matchAll|g?regexpr|regmatches|str_match_all|str_extract_all)\b"
     r"|\.scan\b")
+_CODE_SEEKS_RE = re.compile(   # `line.startswith("\\input{")`, `m.replace(/\\input\{(.*?)\}/g, f => ...)`, `if (/\\input\{(.*?)\}/)`
+    r"\b(?:start_?s?_?[wW]ith\??|split|partition)\(\s{0,9}r?[\"'`]\\{1,2}(?:input|include(?!graphics)|subfile)\b"
+    r"|(?:\b(?:match|search|exec|replace\w{0,3}|g?sub)\(\s{0,9}r?|\(|=~\s{0,9}|=\s{0,9})"
+    r"[\"'/`][.^\\s*]{0,9}(?:\(\??:?)?(?:input|include(?!graphics)|subfile)\b[^\n\"']{0,30}\{\(")
 _CODE_WRITES_RE = re.compile(r"[\"'][wax]b?\+?[\"']|\bwrite|\bcopy|\brename|\.replace\(\w")
 _CODE_ARGS_RE = re.compile(r"\bargv\b|\bARGV\b|\bcommandArgs\b|\bargparse\b|\bfileinput\b|\$[1-9@]")
 # JavaScript's `sections/${n}.tex`, and "tables" in f"{ROOT}/tables/{name}".
@@ -1204,6 +1210,8 @@ class _Command:
         self.bulk = False         # a script looks for LaTeX files, and may change what it finds
         self.blind = False        # a program may write LaTeX files, and nothing says in which folder
         self.beside = {}          # files that a script may write, though it does not name them in full
+        self.roams = False        # a script writes LaTeX files, and does not say in which folder
+        self.to_latex = False     # `python3 x.py > table.tex`
         self.placed = set()       # scripts that name the folders they write to ...
         self.spots = False        # ... and whether the one that is read now has named one
         self.reading = 0          # it walks through a script now
@@ -1258,7 +1266,7 @@ class _Command:
     def merge(self, other):
         """Add what `other` found by reading the same text as another shell:
         every file either of them names, and the stricter of the two verdicts."""
-        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk", "blind"):
+        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk", "blind", "roams"):
             setattr(self, name, getattr(self, name) or getattr(other, name))
         for name in ("edits_only", "by_line", "ours"):
             setattr(self, name, getattr(self, name) and getattr(other, name))
@@ -1387,6 +1395,7 @@ class _Command:
         if not (prog in _SHELLS or _INTERPRETER_RE.fullmatch(prog) or _RUNNER_RE.fullmatch(prog)) or any(a[:1] != "-" for a in args):
             fed = []   # `python3 < fix.py` and `cat fix.py | python3 -` run fix.py
         self.walked_script = False
+        self.to_latex = any(op[0] == ">" and _is_latex_path(_plain(v)) for op, _, w in segment.redirects for v in self.values(w))
         for given in self.rounds(words, given) if split else (given,):
             wrote |= self.program(*self.unwrap([*given, *filter(self.on_disk, fed)])[:2], texts, piped or extra, env)
         self.harmless = words[0].literal is not None and prog in _READ_ONLY_PROGRAMS | _STEADY | _DECLARES
@@ -2084,6 +2093,7 @@ class _Command:
             found += [p for text in self.mentioned_scripts(prog, [*args, *texts]) for p in self.code(text, dirs)[0]]
         if others:
             self.mark("replace", [], False, list(dict.fromkeys(others)))
+        self.roams = self.roams or not (known or stored in self.placed or self.to_latex) and bool(_LATEX_MENTION_RE.search(stored))
         return self.mark("replace", list(dict.fromkeys(found)), known, placed=stored in self.placed, scripted=scripted - own_names)
 
     def save_script(self, files, texts, append=False):
@@ -2293,7 +2303,8 @@ class _Command:
         self.turns += len(text) // _MAX_PATH
         if self.turns > _MAX_TURNS:
             return [], False
-        included = all(r.search(text) for r in (_CODE_INPUTS_RE, _CODE_FINDS_RE, _CODE_WRITES_RE))
+        included = _CODE_WRITES_RE.search(text) and (
+            _CODE_INPUTS_RE.search(text) and _CODE_FINDS_RE.search(text) or _CODE_SEEKS_RE.search(text))
         text, modes = _CODE_MODE_RE.subn(r"\1", _MACRO_RE.sub(" ", text))
         more = included or _CODE_TEMPLATE_RE.search(text)   # it writes other files, too
         beside = []
@@ -2336,7 +2347,7 @@ class _Command:
         into = []
         for name in strings:
             # `PROJ/*.tex` and f"PROJ/{name}.tex" name the folder PROJ.
-            head = re.match(r"(?:[^*?\[{%]*[/\\])?", name).group() if re.search(r"[*?\[{%]", name) else ""
+            head = re.match(r"(?:[^*?\[{%$`]*[/\\])?", name).group() if re.search(r"[*?\[{%$`]", name) else ""
             folders = self.folder_of(name.translate(_QUOTED), places)   # HERE / "../paper/tables"
             into += folders
             for folder in folders or self.folder_of(head.translate(_QUOTED), places):
@@ -2358,7 +2369,7 @@ class _Command:
         known = known and len(within) < 2 * _MAX_DIRS
         moves, landed = _CODE_COPY_RE.search(text), set()   # folders where we know what it writes
         names = dict.fromkeys((m.group(1) or m.group(2)).translate(_QUOTED) for m in _CODE_NAME_RE.finditer(text))
-        self.bulk = self.bulk or bool(included or _CODE_LISTS_RE.search(text) or any("*" in n for n in names))
+        self.bulk = self.bulk or bool(included or _CODE_LISTS_RE.search(text) or _CODE_ANY_RE.search(text))
         for name in names:
             if name[:1] == "/" and any(self.stat(d / name.lstrip("/")) for d in within):
                 name = name.lstrip("/")   # root + "/main.tex"
@@ -3538,7 +3549,7 @@ def _shell_plan(tool, cmd, cwd):
                     into=() if command.blind or command.bulk or command.edits_only or not command.unseen else
                     (*((p, True) for p in filled), *((p, not command.anywhere) for p, may_write in command.folders.items()
                                                      if may_write and p not in filled)),
-                    direct=tuple(command.direct))
+                    direct=() if command.bulk or command.roams else tuple(command.direct))
 
 
 def _hook_plan(data):

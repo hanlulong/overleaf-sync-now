@@ -4397,6 +4397,24 @@ class CommandWithoutNamesTests(SimTest):
                 self.hook("Read", "main.tex")
                 self.later(200)
 
+    def test_the_command_names_a_file_and_a_script_changes_others(self):
+        fix = "s = open(p).read(); open(p, 'w').write(s.replace('a', 'b'))"
+        self.put(self.folder, {
+            "all.py": "import os\nprint('main.tex')\nos.system('sed -i.bak s/a/b/ */*.tex')\n",
+            "starts.py": f"for line in open('main.tex'):\n    if line.startswith('\\\\input{{'):\n        p = line.strip()[7:-1]\n        {fix}\n",
+            "inputs.js": "const m = fs.readFileSync('main.tex', 'utf8');\nm.replace(/\\\\input\\{([^}]+)\\}/g, (_, f) => fs.writeFileSync(f, 'x'));\n",
+            "names.pl": "for my $f (qw(t1.tex t2.tex)) { open(my $h, '>', \"tables/$f\"); print $h 'x'; }\n",
+            "blind.py": f"p = sys.stdin.readline() + '.tex'\n{fix}\n"})
+        for i, script in enumerate(("python3 all.py", "python3 starts.py", "node inputs.js", "perl names.pl", "python3 blind.py")):
+            for command in (script, f"sed -i s/a/b/ main.tex; {script}"):
+                with self.subTest(command=command):
+                    self.ol.web_append("tables/t2.tex", f"TYPING{i}")
+                    self.later(5)
+                    self.assertEqual(self.run_in(self.folder, command), 2)
+                    self.assertIn(f"TYPING{i}", self.read("tables/t2.tex"))
+                    self.hook("Read", "tables/t2.tex")
+                    self.later(200)
+
     def test_files_that_a_script_makes_and_the_command_copies(self):
         self.put(self.code, {"gen.py": "for n in names:\n    open(f'out/tables/{n}.tex', 'w').write('x')\n"})
         self.ol.web_append("refs.bib", "WEB")
