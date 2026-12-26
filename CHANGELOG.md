@@ -20,7 +20,7 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   only the file named in the command is read, not the functions it calls from other files.
 - **Files that the same command had just made were not expected in a copy.** After
   `python3 gen.py && cp out/*.tex tables/`, only the files that `out/` had before were
-  checked.
+  checked. Now all `.tex` files in `tables/` are.
 - **A script that copies a folder into the project was not recognised** when its
   code is in the command itself and also named a `.tex` file, for example
   `shutil.copytree(new, "tables")` followed by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
