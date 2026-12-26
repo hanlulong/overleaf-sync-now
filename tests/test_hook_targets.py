@@ -1300,8 +1300,13 @@ class ScriptShapeTests(unittest.TestCase):
     # copies
     COPIES = (
         ("cat > out/tables/t3.tex <<'E'\nx\nE\ncp -r out/tables/ @P/tables/", {}, ALL),
-        ("python3 gen.py; cp out/tables/*.tex @P/tables/", {"gen.py": "x = 1\n"}, ALL),
-        ("cp a.csv out/tables/t3.tex && for f in out/tables/*; do cp $f @P/tables/; done", {}, ALL),
+        ("python3 gen.py; cp out/tables/*.tex @P/tables/", {"gen.py": "x = 1\n", "P/tables/t3.tex": "3"}, "tables/t1.tex|tables/t2.tex|tables/t3.tex"),
+        ("cp a.csv out/tables/t3.tex && for f in out/tables/*; do cp $f @P/tables/; done", {"P/tables/t3.tex": "3"}, "tables/t1.tex|tables/t2.tex|tables/t3.tex"),
+        ("python3 gen.py; for f in out/tables/*.tex; do mv $f @P/tables/; done", {"gen.py": "x = 1\n", "P/tables/t3.tex": "3"}, "tables/t1.tex|tables/t2.tex|tables/t3.tex"),
+        ("python3 gen.py; for f in out/tables/*; do cp -r $f @P/tables/; done", {"gen.py": "x = 1\n"}, ALL),
+        ("python3 gen.py; cp -r out/tables/* @P/tables/", {"gen.py": "x = 1\n"}, ALL),
+        ("git add -A && git commit -m x && mv out/tables/t1.tex @P/tables/", {}, "tables/t1.tex"),
+        ("=git commit -qm x; mkdir -p new; cp notes.md new/ && cp *.tex new/", {}, "new/main.tex"),
         ("mkdir -p x && cp out/tables/*.tex @P/tables/", {}, "tables/t1.tex|tables/t2.tex"),
         ("python3 -c 'print(1)' > log.txt; cp out/tables/*.tex @P/tables/", {}, "tables/t1.tex|tables/t2.tex"),
         ("source env.sh; cp out/tables/* $TAB/", {"env.sh": "TAB=@P/tables\n"}, "tables/t1.tex|tables/t2.tex"),
@@ -1409,6 +1414,21 @@ class ScriptShapeTests(unittest.TestCase):
         command = self.fill("cp -r out/. @P/; ls @P/main.tex")
         plan = cli._hook_plan({"tool_name": "Bash", "cwd": str(self.base / "C"), "tool_input": {"command": command}})
         self.assertTrue(plan.whole and any(w and cli._real_path(p) == self.base / "P" for p, w in plan.folders), plan)
+
+    def test_files_that_only_a_script_or_a_copy_has_are_all_guarded(self):
+        """HookPlan.unseen and .derived: an earlier pull can have changed what the command does not name."""
+        for command, files, unseen, named in (
+                ("python3 export.py && head @P/tables/t1.tex", self.EXPORT, False, True), ("python3 export.py", self.EXPORT, False, False),
+                ("python3 export.py && cp out/tables/t1.tex @P/tables/", self.EXPORT, False, True),
+                ("python3 export.py $N && head @P/tables/t1.tex", self.EXPORT, True, True),
+                ("python3 many.py && head @P/tables/t1.tex", {"many.py": "for n in names:\n    open(f'@P/tables/{n}.tex', 'w')\n"}, True, True),
+                ("python3 gen.py && cp -r out/tables @P/ && cat @P/tables/t1.tex", {"gen.py": "x = 1\n"}, True, True),
+                ("python3 gen.py && for f in @P/tables/*.tex; do head $f; done", {"gen.py": "x = 1\n"}, False, True)):
+            with self.subTest(command=command):
+                self.look(command, files)
+                plan = cli._hook_plan({"tool_name": "Bash", "cwd": str(self.base / "C"), "tool_input": {"command": self.fill(command)}})
+                self.assertEqual((plan.unseen, bool(set(plan.paths) - set(plan.derived))), (unseen, named))
+        self.assertFalse([p for p, _ in plan.folders])   # the loop only reads there: `written` has to say it
 
     def test_what_changes_nothing_is_left_alone(self):
         for command, files in self.NOTHING:
