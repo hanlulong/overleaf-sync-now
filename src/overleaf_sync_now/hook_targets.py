@@ -1203,6 +1203,7 @@ class _Command:
         self.direct = set()       # the files that it writes itself
         self.bulk = False         # a script looks for LaTeX files, and may change what it finds
         self.blind = False        # a program may write LaTeX files, and nothing says in which folder
+        self.beside = {}          # files that a script may write, though it does not name them in full
         self.placed = set()       # scripts that name the folders they write to ...
         self.spots = False        # ... and whether the one that is read now has named one
         self.reading = 0          # it walks through a script now
@@ -2061,7 +2062,11 @@ class _Command:
         own_names, scripted = set(found), set()
         for text in texts:
             before = {f for f, may_write in self.folders.items() if may_write}
-            paths, sure = self.code(text, [*dirs, *places], given, places) if text is stored else self.code(text, dirs, given)
+            if text is stored:   # what a script seems to write, too; code in the command names it itself
+                paths, sure = self.code(text, [*dirs, *places], given, places)
+                paths = [*paths, *self.beside.get(text, ())]
+            else:
+                paths, sure = self.code(text, dirs, given)
             found, known, exact = found + paths, known and sure, exact and sure
             self.derived.update(paths if text is stored else ())
             scripted.update(paths if text is stored else ())
@@ -2284,12 +2289,14 @@ class _Command:
         return self.known[key]
 
     def code_files(self, text, dirs, args, places):
+        script = text
         self.turns += len(text) // _MAX_PATH
         if self.turns > _MAX_TURNS:
             return [], False
         included = all(r.search(text) for r in (_CODE_INPUTS_RE, _CODE_FINDS_RE, _CODE_WRITES_RE))
         text, modes = _CODE_MODE_RE.subn(r"\1", _MACRO_RE.sub(" ", text))
         more = included or _CODE_TEMPLATE_RE.search(text)   # it writes other files, too
+        beside = []
         found, known, dirs = {}, not modes and not _CODE_LISTS_RE.search(text), list(dirs)
         strings = list(dict.fromkeys(m.group(2) for m in itertools.islice(_CODE_FOLDER_RE.finditer(text), 200)))
         strings += [m.group(1).strip() for m in itertools.islice(_CODE_BARE_RE.finditer(text), 200)]
@@ -2361,7 +2368,7 @@ class _Command:
             root = _CODE_ROOT_RE.match(_plain(name))
             if root:   # f"{PAPER}/numbers.tex" besides f"{PAPER}/tables/{n}.tex"
                 rest = _plain(name)[root.end():].translate(_QUOTED)
-                found.update(dict.fromkeys(p for p in self.locate(rest, dirs)[0] if self.stat(p)))
+                beside += [p for p in self.locate(rest, dirs)[0] if self.stat(p)]
             if not there and re.match(r"[/~]|[A-Za-z]:", name):
                 self.new_file(paths)
             known = known and sure and bool(there)
@@ -2379,8 +2386,8 @@ class _Command:
                 if known and there:
                     self.in_each(word, named, found)
         if not known:   # save(PAPER, "numbers", text)
-            found.update(dict.fromkeys(d / f"{s}.tex" for d in dict.fromkeys(dirs) for s in strings
-                                       if f"{s}.tex".lower() in self.listing(d)))
+            beside += [d / f"{s}.tex" for d in dict.fromkeys(dirs) for s in strings if f"{s}.tex".lower() in self.listing(d)]
+        self.beside.setdefault(script, {}).update((p, None) for p in beside if p not in found)
         if known and found:   # a script that names no LaTeX file may write any
             folders = [*into, *(d for d in within if d not in given), *here, *filled]
             known = self.in_folders(folders, copies, landed, found)
