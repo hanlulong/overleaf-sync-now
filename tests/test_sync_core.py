@@ -4299,14 +4299,37 @@ class CommandWithoutNamesTests(SimTest):
                 self.assertEqual(self.run_in(self.folder.parent.parent, command), 0)
         self.assertEqual(self.run_in(self.code, "git pull"), 0)
 
+    def put_loop(self):
+        self.put(self.code, {"loop.py": f"P = '{self.folder.as_posix()}'\nprint(open(P + '/main.tex').read())\n"
+                                        "for n in names:\n    open(f'{P}/tables/{n}.tex', 'w').write('x')\n"})
+
+    def test_a_file_that_was_deleted_on_the_web(self):
+        """The script names main.tex, but it may write the outdated copy as well."""
+        self.put_loop()
+        self.ol.web_remove("tables/t2.tex")
+        self.later(300)
+        for _ in range(2):
+            self.assertEqual(self.run_in(self.code, "python3 loop.py"), 2)
+            self.later(60)
+        self.assertEqual(self.run_in(self.code, "python3 export.py"), 0)     # writes only t1.tex
+        (self.folder / "tables/t2.tex").unlink()
+        self.assertEqual(self.run_in(self.code, "python3 loop.py"), 0)
+
+    def test_a_script_that_may_write_a_file_that_is_edited_on_the_web_now(self):
+        """It gets the newest text of that file, although it does not name it."""
+        self.put_loop()
+        self.ol.web_append("tables/t2.tex", "WEB")
+        self.later(5)
+        self.assertEqual(self.run_in(self.code, "python3 loop.py"), 2)
+        self.assertIn("WEB", self.read("tables/t2.tex"))
+
     def test_text_that_was_pulled_earlier_and_not_read(self):
         """What a copied folder or a script names does not stand for all that the command changes."""
         self.ol.web_append("tables/t2.tex", "WEB")
         self.later(300)
         self.assertEqual(self.hook("Read", "main.tex")[0], 0)
         self.assertIn("WEB", self.read("tables/t2.tex"))
-        self.put(self.code, {"loop.py": f"P = '{self.folder.as_posix()}'\nprint(open(P + '/main.tex').read())\n"
-                                        "for n in ('t1', 't2'):\n    open(f'{P}/tables/{n}.tex', 'w').write('x')\n"})
+        self.put_loop()
         for command in ("python3 loop.py", f"find '{self.folder}' -name '*.tex' | python3 loop.py",
                         f"sed s/1/2/ a.txt > out/tables/t2.tex; cp -r out/tables/ '{self.folder}/tables/'",
                         f"python3 gen.py; cp out/tables/*.tex '{self.folder}/tables/'"):

@@ -5970,8 +5970,9 @@ def _pending_block(entry, report, tool):
 def _wanted(entry, which="written"):
     """The files a call may write ("targets": or read), as paths in the project;
     None = any LaTeX file, when the command does not name its targets. One that
-    names some of them (`python3 x.py > table.tex`) needs only those pulled."""
-    if entry["all"] and not (which == "targets" and entry["written"]):
+    names some of them (`python3 x.py > table.tex`) needs only those pulled, but
+    names that only a script has (`python3 x.py`) do not stand for all it writes."""
+    if entry["all"] and not (which == "targets" and entry["written"] and entry["named"]):
         return None
     names = _overleaf_names(entry["key"], entry["folder"], entry[which], entry.get("report") or {})
     return set(names.values()) - {None}
@@ -6124,7 +6125,7 @@ def _guard_write(key, entry, plan, data, report, before, reader):
     old = {names[p]: gone[names[p]] for p in targets if names[p] in gone and _path_key(p) not in deletes}
     # `find . -name '*.tex' -exec sed -i ...` reaches them too. A script that
     # runs next to `cat main.tex` is not taken for one that changes every file.
-    unnamed = entry["all"] and not targets and (plan.in_place or not entry["targets"])
+    unnamed = entry["all"] and (not entry["named"] or plan.in_place and not targets)
     if unnamed:
         old = {rel: new for rel, new in gone.items() if _is_latex_path(rel)}
     if len(old) > 5 or (old and unnamed):
