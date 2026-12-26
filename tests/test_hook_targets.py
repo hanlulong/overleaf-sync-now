@@ -1289,6 +1289,7 @@ class ScriptShapeTests(unittest.TestCase):
         ("snakemake --cores 1", {"Snakefile": "rule a:\n    output: '@P/tables/t1.tex'\n    script: 'x.py'\n"}, T1),
         ("uv run --with black export.py", EXPORT, T1), ("uv run --env-file .env python export.py", {".env": "A=1\n", **EXPORT}, T1),
         ("jupyter nbconvert --execute a.ipynb b.ipynb", {"a.ipynb": NOTEBOOK % "1", "b.ipynb": NOTEBOOK % "open('@P/main.tex', 'w')"}, "main.tex"),
+        ("=jupyter nbconvert --execute a.ipynb", {"P/a.ipynb": NOTEBOOK % "!sed -i.bak s/a/b/ main.tex"}, "main.tex"),
         ("make", {"Makefile": "include config.mk\nall: $(PAPER)/tables/t1.tex\n$(PAPER)/tables/t1.tex: export.py\n\tpython3 export.py\n",
                   "config.mk": "PAPER = @P\n", **EXPORT}, T1),
         ("make", {"Makefile": "SRC = t1.py\nall: $(SRC:%.py=../P/tables/%.tex)\n../P/tables/%.tex: %.py\n\tpython3 $< > $@\n"}, T1),
@@ -1310,15 +1311,30 @@ class ScriptShapeTests(unittest.TestCase):
         ("put() { cp \"$1\" \"@P/tables/$2\"; }; put out/tables/t1.tex t1.tex", {}, ALL),
         ("find out/tables -type f | while read -r f; do cp \"$f\" \"@P/tables/$(basename \"$f\")\"; done", {}, ALL),
         ("=for f in $(git ls-files); do sed -i s/a/b/ $f; done", {}, ALL), ("=git ls-files | while read f; do sed -i s/a/b/ $f; done", {}, ALL),
-        ("=grep -rl foo . | xargs sed -i s/foo/bar/", {}, ALL), ("=git ls-files | xargs sed -i s/a/b/", {}, ALL))
+        ("=grep -rl foo . | xargs sed -i s/foo/bar/", {}, ALL), ("=git ls-files | xargs sed -i s/a/b/", {}, ALL),
+        # lists that may have LaTeX files in them, although no name in the command says so
+        ("=find * -type f | xargs sed -i s/a/b/", {}, ALL), ("=for f in $(find sec* -type f); do sed -i s/a/b/ $f; done", {}, ALL),
+        ("=fix() { find \"$1\" -type f | xargs sed -i s/a/b/; }; fix \"$D\"", {}, ALL),
+        ("=git ls-files ':!*.pdf' | xargs sed -i s/a/b/", {}, ALL), ("=git ls-files -o -x '*.pdf' | xargs sed -i s/a/b/", {}, ALL),
+        ("=for f in $(grep -v '^#' list.txt); do sed -i s/a/b/ $f; done", {"P/list.txt": "main.tex\n"}, ALL),
+        ("cp -r $(find out -type d -name tables) @P/", {}, ALL), ("=find . -name '*.aux' | sed 's/aux$/tex/' | xargs sed -i s/a/b/", {}, ALL),
+        ("=ls sections/*.md | while read -r f; do sed -i s/a/b/ $(dirname $f)/*; done", {"P/sections/a.md": ""}, ALL),
+        # a branch with the name of a folder; `-e` says what is kept
+        ("=git checkout docs", {"P/docs/a.md": ""}, ALL), ("=git clean -fd -e code", {"P/code/a.py": ""}, ALL),
+        ("=find . ! -type d -name '*.tex' -delete", {}, ALL), ("=find . -type d -print -or -name '*.tex' -delete", {}, ALL),
+        ("ln -sfn next latest && cp -r latest/tables/ @P/tables/; ls @P/main.tex", {"latest/tables/t1.tex": "", "next/tables/t3.tex": ""}, ALL),
+        ("=rsync -a --remove-source-files sections/ bak/; ls main.tex", {}, "sections/intro.tex"),
+        ("CODE=$(cat gen.py); python3 -c \"$CODE\" && cp -r out/tables @P/; ls @P/main.tex", {"gen.py": "x = 1\n"}, ALL),
+        ("./sync.py", {"sync.py": "#!/usr/bin/env python3\nimport shutil\nshutil.copytree('out/tables', '@P/tables', dirs_exist_ok=True)\n"}, ALL))
     # what Python scripts do to the files that they name
     WRITES = ("open('main.tex', 'w').close()", "open('main.tex', mode='a')", "open('main.tex', encoding='utf-8', mode=how)", "open('main.tex', how)",
               "open(*args)  # main.tex", "Path('main.tex').open('w')", "Path('main.tex').open(how)", "import os\nos.replace('a', 'main.tex')",
               "from pathlib import Path\nPath('a').replace('main.tex')", "f = open\nf('main.tex', 'w')", "print('x', file=out)  # main.tex",
               "import importlib\nimportlib.import_module('x').go('main.tex')", "import os\nos.symlink('a', 'main.tex')",
-              "import os\nf = os.fdopen(3, 'w')  # main.tex", "open(os.path.join('.', 'main.tex'), 'w')")
+              "import os\nf = os.fdopen(3, 'w')  # main.tex", "open(os.path.join('.', 'main.tex'), 'w')",
+              "from pathlib import Path\nfor f in Path('new').iterdir():\n    f.replace(Path('.') / 'main.tex')")
     LOOKS = ("t = open('main.tex').read()", "t = open('main.tex', encoding='utf-8').read()", "open('main.tex', 'r', errors='ignore')", "open('main.tex', mode='rb')",
-             "import re\nprint(re.findall('a', open('main.tex').read()))", "t = open('main.tex').read().replace('a', 'b')",
+             "import re\nprint(re.findall('a', open('main.tex').read()))", "t = open('main.tex').read().replace('a', 'b').replace(str(1), f(2, 3))",
              "import sys\nprint('x', file=sys.stderr)  # main.tex", "# open the file main.tex\nprint(len(open('main.tex').read()))",
              "from pathlib import Path\nprint(Path('main.tex').read_text(encoding='utf-8'))", "import os\nopen(os.path.join('.', 'main.tex'), 'r')")
     NOTHING = (
@@ -1327,7 +1343,9 @@ class ScriptShapeTests(unittest.TestCase):
         ("pytest --collect-only export.py", EXPORT), ("uv run pre-commit run --files export.py", EXPORT), ("snakemake -n", {"Snakefile": "open('@P/main.tex', 'w')\n"}),
         ("=python3 detect.py", {"P/detect.py": "for box in boxes:\n    out.write(box.cls)\n    print(box.cls, self.cls[0])\n"}),
         ("=git gc", {}), ("=git stash drop", {}), ("=git clean -n", {}), ("=git apply --check x.patch", {}), ("=git submodule status", {}),
-        ("=git checkout -- code/", {"P/code/a.py": ""}), ("=git restore code", {"P/code/a.py": ""}), ("=git lfs ls-files", {}),
+        ("=git checkout -- code/", {"P/code/a.py": ""}), ("=git checkout code/", {"P/code/a.py": ""}), ("=git clean -fd code", {"P/code/a.py": ""}),
+        ("=find code -name Makefile | xargs sed -i s/a/b/", {"P/code/a.py": ""}), ("=find code/* -type f | xargs sed -i s/a/b/", {"P/code/a.py": ""}),
+        ("=rg --files code | xargs sed -i s/a/b/", {"P/code/a.py": ""}), ("./tool.py", {"tool.py": "#!/usr/bin/env python3\nprint(1)\n"}), ("=git restore code", {"P/code/a.py": ""}), ("=git lfs ls-files", {}),
         ("=git ls-files '*.py' | xargs sed -i s/a/b/", {}), ("=grep -rl --include='*.py' foo . | xargs sed -i s/foo/bar/", {}),
         ("=grep -rl foo code | xargs sed -i s/foo/bar/", {"P/code/a.py": ""}), ("=rg -l foo -t py | xargs sed -i s/foo/bar/", {}),
         ("=git ls-files '*.py' | grep -v test | xargs sed -i s/a/b/", {}), ("=fd -e py | xargs sed -i s/a/b/", {}),
@@ -1435,13 +1453,20 @@ class ScriptShapeTests(unittest.TestCase):
                 (".\\build.bat", {"build.bat": "@echo off\nset PAPER=..\\P\ncopy out\\tables\\t1.tex \"%PAPER%\\tables\\\"\n"}),
                 (".\\build.bat", {"build.bat": "@echo off\ncall python %~dp0export.py\n", **self.EXPORT}),
                 ('cmd /c "python export.py"', self.EXPORT), ("robocopy out\\tables ..\\P\\tables", {}),
-                ("xcopy out\\tables ..\\P\\tables /E /Y", {}), ("Expand-Archive new.zip -DestinationPath ..\\P -Force", {})):
+                ("xcopy out\\tables ..\\P\\tables /E /Y", {}), ("Expand-Archive new.zip -DestinationPath ..\\P -Force", {}),
+                ("Expand-Archive new.zip ..\\P -Force", {}), ("xcopy //E //Y out\\tables ..\\P\\tables", {})):
             with self.subTest(command=command):
                 self.look(command, files)
                 found = hook_targets._parse("PowerShell", command, self.base / "C", windows=True, named=False)
                 self.assertTrue(found.writes)
                 self.assertTrue({cli._real_path(p) for p in found.paths} & {self.base / "P" / self.T1} or found.whole and any(
                     w and self.base / "P" == cli._real_path(p) for p, w in found.folders.items()), found.paths)
+        self.look("ls", {})   # these delete what the source does not have, or take the files away
+        for command, folder in (("robocopy out\\tables ..\\P\\tables /MIR", "tables"), ("robocopy out\\tables ..\\P\\tables /E /PURGE", "tables"),
+                                ("robocopy ..\\P\\sections bak /MOVE /E", "sections")):
+            with self.subTest(command=command):
+                found = hook_targets._parse("PowerShell", command + "; cat ..\\P\\main.tex", self.base / "C", windows=True)
+                self.assertTrue(found.whole and any(w and self.base / "P" / folder == cli._real_path(p) for p, w in found.folders.items()), found.folders)
         self.look("ls", {"show.ps1": "Get-ChildItem out\nWrite-Host done\n"})
         self.assertFalse(hook_targets._parse("PowerShell", ".\\show.ps1", self.base / "C", windows=True, named=False).writes)
 
