@@ -6064,18 +6064,20 @@ def _guard_write(key, entry, plan, data, report, before, reader):
     skip = {None, *gone, *(report.get("failed") or ())}
     unread = {*_unread_pulls(key, rewritten - skip, reader, plan.by_line),
               *_unread_pulls(key, deleted - skip, reader)} - hit
+    own = (" If the command puts its own text into them, carry the web edits over: else they are lost, and no later "
+           "check reports it.") if tool in ("Bash", "PowerShell") and not plan.in_place else ""
     if unread:
         blocks.append(
             f"[overleaf-sync-now] Newer web edits were pulled into {_names(unread)} earlier, and you have "
             f"not read them yet. Read the file(s), then retry; this {tool} was blocked so that they do not "
-            f"get lost."
+            f"get lost.{own}"
         )
     if hit:
         blocks.append(
             f"[overleaf-sync-now] Refreshed from Overleaf: newer web edits were just "
             f"pulled into {_names(hit)}. Re-read the file(s) before editing; this {tool} "
             f"was planned against the old content and was blocked so it does not "
-            f"overwrite them. If this message comes back for the same file, stop and tell the "
+            f"overwrite them.{own} If this message comes back for the same file, stop and tell the "
             f"user: someone is editing it on overleaf.com right now."
         )
 

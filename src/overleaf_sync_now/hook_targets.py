@@ -980,7 +980,9 @@ _CODE_READING_RE = re.compile(r"\s*(?:(?:encoding|errors|newline|buffering)\s*=.
 # `self.cls` and `box.cls` in Python, but not "my.cls"
 _CODE_ATTRIBUTE_RE = re.compile(r"(?<=[\w)\]])\.cls\b(?![\"'}])")
 _READING_MODULES = {"re", "sys", "os", "pathlib", "glob", "collections", "json", "argparse", "itertools", "math", "csv",
-                    "string", "textwrap", "difflib", "datetime", "typing", "functools", "statistics", "__future__"}
+                    "string", "textwrap", "difflib", "datetime", "typing", "functools", "statistics", "__future__",
+                    "abc", "bisect", "calendar", "contextlib", "dataclasses", "decimal", "enum", "fnmatch", "fractions", "hashlib",
+                    "heapq", "html", "operator", "random", "time", "unicodedata", "warnings"}
 _OUTPUT_OPTION_RE = re.compile(r"-{1,2}o(?:ut(?:put)?(?:[-_]file)?)?", re.IGNORECASE)
 _OUTPUT_DIR_RE = re.compile(r"-[Cdo]|--?(?:out|dest|target|directory)[\w-]*", re.IGNORECASE)
 # A command without a LaTeX extension is also ours if it runs a script, or changes files without naming them: then the
@@ -1108,6 +1110,11 @@ _CODE_BELOW_RE = re.compile(r"[\"'`][$#]?\{[^{}\n]{1,80}\}/([^\"'`{}\n]{1,200})(
 _CODE_START_RE = re.compile(r"[$#]?\{[^{}\s]{1,80}\}/")
 _CODE_ROOT_RE = re.compile(r"(?:[$#]?\{[^{}\n]{1,80}\}|\$\w+|`\w+'|%s)/")   # f"{PAPER}/a.tex", "$paper/a.tex"
 _CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
+# Code that copies into a folder that only a name says: copytree("out", PAPER), f"cp -r out/. {P}/", ["cp", "-r", "out", P].
+_CODE_PUTS_RE = re.compile(
+    r"\b(?:shutil\.(?:copy\w*|move)|copy_?tree|cpSync|copyFileSync|file\.copy)\((?:[^()\n,]|\([^()\n]{0,200}\)){1,300},\s{0,9}[\w.]{1,80}\s{0,9}[,)]"
+    r"|[\"'`;&|]\s{0,9}(?:cp|gcp|mv|rsync|ditto)\s[^\"'`\n]{0,300}\s[$#]?\{[^{}\n]{1,80}\}/?\s{0,9}[\"'`;&|]"
+    r"|[\"'](?:cp|gcp|mv|rsync|ditto)[\"'][^\]\n]{0,300},\s{0,9}(?:str\()?[\w.]{1,80}\)?\s{0,9}\]")
 _AWK_STRING_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?')
 _AWK_PATTERN_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?|/(?:\\.|[^/\\\n])+/')
 _MACRO_RE = re.compile(r"\\[A-Za-z]+\*?(?:\[[^\[\]{}\n]*\])?\{[^{}\n]*\}")
@@ -2100,9 +2107,10 @@ class _Command:
         for path in (p for f in files if not _is_latex_path(f) for p in self.places(f)) if any(texts) else ():
             known = self.scripts.setdefault(path, [])
             if append and known or len(known) >= _MAX_DIRS:
-                known[:] = ["\n".join([old, *texts]) for old in known]
+                more = "\n".join(["", *texts])   # `cat "$a" >> "$b"`, over and over, can double both
+                known[:] = [old + more * (len(old) + len(more) <= _MAX_SCRIPT) for old in known]
             else:
-                known += [t for t in texts if t not in known]
+                known += [t for t in texts if t not in known and len(t) <= _MAX_SCRIPT]
 
     def script(self, value):
         """What this command wrote into the file `value`: every text it may hold."""
@@ -2271,7 +2279,8 @@ class _Command:
         if not (_LATEX_MENTION_RE.search(text) or _may_change_folders(text)
                 or (self.mentions or self.hint) and _CODE_ARGS_RE.search(text)):
             text = ""
-        elif values and values[-1][-6:].lower() != ".ipynb" and _only_looks(text, python, self.local):
+        elif (values and (python or not _SCRIPT_EXT_RE.search(values[-1])) and values[-1][-6:].lower() != ".ipynb"
+              and _only_looks(text, python, self.local)):
             self.searches, text = True, ""
         elif values:
             folders = [self.plain_path(self.places(v)[0]).parent for v in values]
@@ -2295,7 +2304,7 @@ class _Command:
         if key not in self.known:   # one script can run a hundred times
             self.spots = False
             self.known[key] = self.code_files(text, dirs, args, places)
-            self.placed.update([text] * self.spots)
+            self.placed.update([text] * (self.spots and not _CODE_PUTS_RE.search(text)))
         return self.known[key]
 
     def code_files(self, text, dirs, args, places):
@@ -2377,9 +2386,10 @@ class _Command:
             there = [p for p in paths if self.stat(p)]
             found.update(dict.fromkeys(there))
             root = _CODE_ROOT_RE.match(_plain(name))
-            if root:   # f"{PAPER}/numbers.tex" besides f"{PAPER}/tables/{n}.tex"
-                rest = _plain(name)[root.end():].translate(_QUOTED)
-                beside += [p for p in self.locate(rest, dirs)[0] if self.stat(p)]
+            # f"{PAPER}/numbers.tex" and f"tab_{n}.tex" besides f"{PAPER}/tables/{n}.tex"
+            rest = "*".join(part.translate(_QUOTED) for part in _CODE_HOLE_RE.split(_plain(name)[root.end() if root else 0:]))
+            if root or "*" in rest:
+                beside += [p for p in self.locate(rest, dirs)[0] if self.stat(p)] if rest[:1] != "*" else []
             if not there and re.match(r"[/~]|[A-Za-z]:", name):
                 self.new_file(paths)
             known = known and sure and bool(there)
@@ -2397,7 +2407,8 @@ class _Command:
                 if known and there:
                     self.in_each(word, named, found)
         if not known:   # save(PAPER, "numbers", text)
-            beside += [d / f"{s}.tex" for d in dict.fromkeys(dirs) for s in strings if f"{s}.tex".lower() in self.listing(d)]
+            stems = [f"{s}.{e}" for s in strings for e in ("tex", "bib")]   # and "sections/intro"
+            beside += [d / n for d in dict.fromkeys(dirs) for n in stems if n.split("/")[0].lower() in self.listing(d) and self.stat(d / n)]
         self.beside.setdefault(script, {}).update((p, None) for p in beside if p not in found)
         if known and found:   # a script that names no LaTeX file may write any
             folders = [*into, *(d for d in within if d not in given), *here, *filled]
@@ -3230,7 +3241,7 @@ def _patch_headers(text):
 
 
 _MAKE_VARIABLE_RE = re.compile(r"(?:export[ \t]+|override[ \t]+)?([\w.-]+)[ \t]*(?::{0,3}|\?|\+)=[ \t]*(.*)")
-_MAKE_RULE_RE = re.compile(r"([^\t#:=][^:=]*?)[ \t]*::?(?!=)((?:\$\([^()]*\)|[^;=])*)(?:;(.*))?$")
+_MAKE_RULE_RE = re.compile(r"([^\t#:=][^:=]*?)[ \t]*::?(?!=)((?:\$\([^()]*\)|[^;=$#]|\$(?!\([^()]*\)))*)(?:#.*|;(.*))?$")
 _MAKE_USE_RE = re.compile(r"\$(?:\(([^()$]*)\)|\{([^{}$]*)\}|([@<^*+?]))")
 
 
@@ -3404,7 +3415,7 @@ def _opens_to_write(text):
 
 def _moves_files(text):
     """Whether Python code calls replace() with one argument: Path.replace(), not str.replace()."""
-    for m in itertools.islice(re.finditer(r"\.replace\(", text), 200):
+    for m in itertools.islice(re.finditer(r"\.replace\((?!\s{0,99}[rRbBfF]{0,2}(?:\"\"\"|\'\'\'))", text), 200):
         depth = 1
         for token in _CODE_TOKEN_RE.finditer(text, m.end(), m.end() + 1000):
             depth += bool(token.group(2)) - bool(token.group(3))
@@ -3535,7 +3546,7 @@ def _shell_plan(tool, cmd, cwd):
         areas, there = {_real_path(a) for a in command.areas}, _real_path(cwd)
         written += [p for p in command.paths if areas.intersection(_real_path(p).parents)]
         # A new folder: the one it is made in is not in `folders` when the command runs there.
-        here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents and not a.is_dir() for a in areas)
+        here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents and not command.is_dir(a) for a in areas)
     folders = tuple((p, may_write or command.anywhere) for p, may_write in command.folders.items())
     filled = {command.plain_path(a if command.is_dir(a) else a.parent) for a in command.areas}
     shown = command.shown.items()

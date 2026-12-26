@@ -1731,6 +1731,32 @@ class PlatformTests(PlanCase):
                     self.assertEqual(self.plan(command, self.out, tool).paths, [self.paper / "main.tex"])
 
 
+class LargeScriptTests(unittest.TestCase):
+    def folder(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return pathlib.Path(tmp.name).resolve()
+
+    def test_a_script_that_appends_files_to_files_needs_little_memory(self):
+        top = self.folder()
+        (top / "report.sh").write_text('out=$1; part=$2\necho x > "$out"\n' + 'cat "$part" >> "$out"\necho y >> "$out"\n' * 20)
+        command = hook_targets._parse("Bash", "bash report.sh a.md b.md", top, named=False)
+        self.assertLess(sum(len(t) for texts in command.scripts.values() for t in texts), 5 * hook_targets._MAX_SCRIPT)
+
+    def test_a_make_rule_with_many_variables_and_a_comment(self):
+        needs = " ".join(f"$(T{i})" for i in range(15))
+        started = time.monotonic()
+        recipes = hook_targets._make_recipes(f"paper: {needs}  # FAST=1; skips the bootstrap\n\tlatexmk main\n", ["paper"])
+        self.assertLess(time.monotonic() - started, 0.05)
+        self.assertEqual(recipes, ["latexmk main"])
+
+    def test_a_copy_into_a_folder_that_cannot_be_looked_at(self):
+        top = self.folder()
+        (top / ("main.t" + "ex")).write_text("x")
+        command = "cp main.t" + 'ex "$@" -r ' + "9" * 300
+        hook_targets._hook_plan({"tool_name": "Bash", "cwd": str(top), "tool_input": {"command": command}})
+
+
 class SpeedTests(PlanCase):
     """A hook that runs into its time limit lets the write through."""
     def test_large_commands(self):

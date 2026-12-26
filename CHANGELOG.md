@@ -41,16 +41,26 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
     With several quick saves, it knows those that the hook saw, not quick saves in your
     editor.
   - More than about 25 newer entries were in the history by the time of the next check.
+    It now looks through about 200 and compares the newest five web edits that a save
+    followed; an older loss is still not reported.
 
   This costs one or two more short requests after some pulls.
 
 ### Changed
 
-- A script, `make` or `git pull` can now be blocked after a co-author's edit, until
-  the agent has read the pulled files; so can a harmless script that only mentions a
-  LaTeX file or a folder with some. A Python script that surely only reads, and uses
-  only Python's own modules, is not. If a file in it was deleted or renamed on Overleaf, it is blocked until the old local
-  copy is gone.
+- **More commands can be blocked.** A script, `make`, `git pull` or `cp -r` that may
+  change LaTeX files in an Overleaf folder is now treated like an edit. After a
+  co-author's edit it is blocked until the agent has read the pulled files. It is also
+  blocked while you are not logged in to Overleaf, or while it is not clear which
+  project the folder is. This can stop a harmless script that only mentions a LaTeX
+  file or a folder with some. A Python script is let through when nothing in it looks
+  like a write and it imports only common modules of Python itself (`re`, `json`,
+  `csv`, `time`, …; not numpy or pandas).
+- When a file was deleted or renamed on Overleaf and the old copy is still here, a
+  command that does not say which LaTeX files it changes (`git pull`, a script that
+  builds the names) is blocked until that copy is gone.
+- The message that blocks a command says that the command can still replace the web
+  edit when it runs again: the agent has to carry the edit over.
 - `sync --force` started in a subfolder of a project changes nothing and says so. It
   replaced the files of the whole project. Naming the subfolder was refused already.
 
