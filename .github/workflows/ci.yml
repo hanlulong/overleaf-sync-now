@@ -28,7 +28,9 @@ jobs:
         include:
           # Install + suite on Windows at one older version, and at the newest,
           # which is what `uv tool install` downloads for a user without Python.
-          # macOS has its own job below.
+          # No macOS job: GitHub often has no free macOS runner, and a job that
+          # finds none marks the whole run as failed. Releases are tested on a
+          # Mac first (CONTRIBUTING.md).
           - os: windows-latest
             python-version: '3.12'
           - os: windows-latest
@@ -44,27 +46,6 @@ jobs:
       # Wheels only: the runners have compilers and most users do not, so a
       # dependency without a wheel for this Python must fail here instead of
       # being built from source.
-      - name: Install (editable, with deps, wheels only)
-        run: 'python -m pip install --only-binary=:all: -e .'
-      - name: Run unit tests
-        run: python -m unittest discover tests -v
-
-  macos:
-    name: test (py${{ matrix.python-version }} / macos-latest)
-    # By hand only (Actions > CI > Run workflow). GitHub often has no free macOS
-    # runner; the job is then cancelled after 15 minutes and marks the whole run
-    # as failed. Releases are tested on a Mac first (CONTRIBUTING.md).
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.12', '3.15']
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.1.0
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Install (editable, with deps, wheels only)
         run: 'python -m pip install --only-binary=:all: -e .'
       - name: Run unit tests
