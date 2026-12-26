@@ -1112,7 +1112,7 @@ _CODE_ROOT_RE = re.compile(r"(?:[$#]?\{[^{}\n]{1,80}\}|\$\w+|`\w+'|%s)/")   # f"
 # `PAPER = Path("/x/Paper")`, `paper <- "/x/Paper"`, `global paper "/x/Paper"`: (name, name, quote, folder).
 _CODE_SET_RE = re.compile(
     r"(?:\b(?:gl(?:obal)?|loc(?:al)?)[ \t]+(\w+)[ \t]+|(?<![\w.])(\w+)[ \t]*(?:=|<-)[ \t]*(?:[\w.]{0,30}\(|r)?)"
-    r"([\"'])((?:[/~.\w]|[A-Za-z]:/)[^\"'`$\\{}\n]{0,300})\3\)?(?:\.\w{1,20}\(\))?[ \t]*;?[ \t]*(?:(?:#|//)[^\n]*)?$", re.MULTILINE)
+    r"([\"'])([A-Za-z]:[\\/][^\"'`${}\n]{0,300}|[/~.\w][^\"'`$\\{}\n]{0,300})\3\)?(?:\.\w{1,20}\(\))?[ \t]*;?[ \t]*(?:(?:#|//)[^\n]*)?$", re.MULTILINE)
 _CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
 # Code that copies into a folder that only a name says: copytree("out", PAPER), f"cp -r out/. {P}/", ["cp", "-r", "out", P].
 _CODE_PUTS_RE = re.compile(
@@ -1221,6 +1221,7 @@ class _Command:
         self.bulk = False         # a script looks for LaTeX files, and may change what it finds
         self.blind = False        # a program may write LaTeX files, and nothing says in which folder
         self.beside = {}          # files that a script may write, though it does not name them in full
+        self.builds = False       # code in the command makes up names: f"sections/{n}.tex"
         self.roams = False        # a script writes LaTeX files, and does not say in which folder
         self.to_latex = False     # `python3 x.py > table.tex`
         self.placed = set()       # scripts that name the folders they write to ...
@@ -1277,7 +1278,7 @@ class _Command:
     def merge(self, other):
         """Add what `other` found by reading the same text as another shell:
         every file either of them names, and the stricter of the two verdicts."""
-        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk", "blind", "roams"):
+        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk", "blind", "roams", "builds"):
             setattr(self, name, getattr(self, name) or getattr(other, name))
         for name in ("edits_only", "by_line", "ours"):
             setattr(self, name, getattr(self, name) and getattr(other, name))
@@ -2087,6 +2088,8 @@ class _Command:
                 paths = [*paths, *self.beside.get(text, ())]
             else:
                 paths, sure = self.code(text, dirs, given)
+                self.builds = self.builds or inline and not sure and bool(paths) and any(
+                    _CODE_HOLE_RE.search(m.group()) for m in _CODE_NAME_RE.finditer(text))
             found, known, exact = found + paths, known and sure, exact and sure
             self.derived.update(paths if text is stored else ())
             scripted.update(paths if text is stored else ())
@@ -2300,17 +2303,20 @@ class _Command:
     def with_folders(self, text):
         """The text of a script with the folder in place of a variable that holds it:
         "$paper/tables/a.tex", f"{PAPER}/tables/a.tex", "`out'/a.tex"."""
+        text = text.replace("\r\n", "\n")
         for _ in range(3 * (len(text) < 100_000)):   # `global tables "$paper/tables"`
             folders, old = {}, text
             for m in itertools.islice(_CODE_SET_RE.finditer(text), 20):
-                folders.setdefault(m.group(1) or m.group(2), []).append(m.group(4).rstrip("/"))
+                folders.setdefault(m.group(1) or m.group(2), []).append(m.group(4).rstrip("/\\"))
             for name, values in folders.items():
                 used = re.compile(rf"(?:[$#]?\{{{name}\}}|\${name}|`{name}')(?=/)")
                 there = {v for v in values if v and self.folder_of(v.translate(_QUOTED))}
                 # Nothing else may give it a value: not `PAPER = sys.argv[1]`, a loop or a parameter.
                 if len(there) == 1 and used.search(text) and len(values) == len(re.findall(
-                        rf"\b(?:(?:gl(?:obal)?|loc(?:al)?|as)[ \t]+|for\w*[ \t(]+){name}\b|->[ \t]*{name}\b"
-                        rf"|\b(?:def|function|lambda)\b[^\n]{{0,300}}\b{name}\b|\b{name}\b[ \t]*(?:,[^=\n]{{0,200}})?(?:=(?!=)|<-|:)", text)):
+                        rf"\b(?:gl(?:obal)?|loc(?:al)?|as)[ \t]+{name}\b|->[ \t]*{name}\b"
+                        rf"|\b{name}\b[ \t]*(?:,[^=\n]{{0,200}})?(?:[-+*/|]?=(?!=)|<-|:)", text)) and not re.search(
+                        rf"\bfor\w*[ \t(]+(?:\w+[ \t]*,[ \t(]*){{0,5}}{name}\b|\b(?:args|syntax|gettoken)\b[^\n]{{0,300}}\b{name}\b"
+                        rf"|\b(?:def|function|lambda)\b(?:[^\n]{{0,300}}|[^()]{{0,80}}\([^)]{{0,600}})\b{name}\b", text):
                     text = used.sub(lambda _, v=min(there): v, text)
             if text == old:
                 break
@@ -3270,7 +3276,7 @@ def _patch_headers(text):
 
 
 _MAKE_VARIABLE_RE = re.compile(r"(?:export[ \t]+|override[ \t]+)?([\w.-]+)[ \t]*(?::{0,3}|\?|\+)=[ \t]*(.*)")
-_MAKE_RULE_RE = re.compile(r"([^\t#:=][^:=]*?)[ \t]*::?(?!=)((?:\$\([^()]*\)|[^;=$#]|\$(?!\([^()]*\)))*)(?:#.*|;(.*))?$")
+_MAKE_RULE_RE = re.compile(r"([^\t#:=][^:=]*?)[ \t]*::?(?!=)((?:\$\([^()]*\)|\\#|[^;=$#]|\$(?!\([^()]*\)))*)(?:#.*|;(.*))?$")
 _MAKE_USE_RE = re.compile(r"\$(?:\(([^()$]*)\)|\{([^{}$]*)\}|([@<^*+?]))")
 
 
@@ -3578,6 +3584,7 @@ def _shell_plan(tool, cmd, cwd):
         here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents and not command.is_dir(a) for a in areas)
     folders = tuple((p, may_write or command.anywhere) for p, may_write in command.folders.items())
     filled = {command.plain_path(a if command.is_dir(a) else a.parent) for a in command.areas}
+    command.unseen = command.unseen or command.builds and command.whole
     shown = command.shown.items()
     return HookPlan(kind, list(command.paths), cwd, folders=folders,
                     whole=kind == "write" and command.whole, shown=tuple(p for p, all_of_it in shown if all_of_it),
@@ -3589,7 +3596,7 @@ def _shell_plan(tool, cmd, cwd):
                     into=() if command.blind or command.bulk or command.edits_only or not command.unseen else
                     (*((p, True) for p in filled), *((p, not command.anywhere) for p, may_write in command.folders.items()
                                                      if may_write and p not in filled)),
-                    direct=() if command.bulk or command.roams else tuple(command.direct))
+                    direct=() if command.bulk or command.roams or command.builds else tuple(command.direct))
 
 
 def _hook_plan(data):

@@ -4420,7 +4420,7 @@ class CommandWithoutNamesTests(SimTest):
         paper, near = self.folder.as_posix(), os.path.relpath(self.folder, self.code).replace(os.sep, "/")
         self.put(self.code, {
             "a.do": f'global paper "{paper}"\nesttab using "$paper/tables/t1.tex", replace\n',
-            "b.do": f'global paper "{near}"\nglobal tables "$paper/tables"\nesttab using "$tables/t1.tex", replace\n',
+            "b.do": f'global paper "{near}"\r\nglobal tables "$paper/tables"\nesttab using "$tables/t1.tex", replace\n',
             "c.py": f"PAPER = '{near}'\nwith open(f'{{PAPER}}/tables/t1.tex', 'w') as f:\n    f.write('x')\n",
             "d.R": f'paper <- "{paper}"\nwriteLines("x", glue("{{paper}}/tables/t1.tex"))\n'})
         scripts = ("stata-mp -b do a.do", "stata -b do b.do", "python3 c.py", "Rscript d.R")
@@ -4431,6 +4431,33 @@ class CommandWithoutNamesTests(SimTest):
                     self.later(300)
                     self.assertEqual(self.run_in(self.code, command), code)
                     self.hook("Read", changed)
+
+    def test_code_in_the_command_that_names_one_file_and_builds_other_names(self):
+        code = ("python3 - <<'E'\nopen('main.tex', 'w').write('x')\nfor n in ('t1', 't2'):\n"
+                "    open(f'tables/{n}.tex', 'w').write('x')\nE")
+        self.ol.web_append("tables/t2.tex", "WEB")
+        self.later(300)
+        self.hook("Read", "main.tex")       # pulls t2.tex, too, and nobody reads it
+        self.assertEqual(self.run_in(self.folder, code), 2)
+        self.hook("Read", "tables/t2.tex")
+        self.assertEqual(self.run_in(self.folder, code), 0)
+        self.ol.web_append("tables/t2.tex", "TYPING")
+        self.later(5)
+        self.assertEqual(self.run_in(self.folder, code), 2)
+        self.assertIn("TYPING", self.read("tables/t2.tex"))
+
+    def test_a_variable_with_a_folder_that_can_have_another_value(self):
+        paper = self.folder.as_posix()
+        self.put(self.folder, {"appendix/t1.tex": "a\n"})
+        write = "    p = Path(out).parent / 'appendix' / 't1.tex'\n    open(f'{out}/t1.tex', 'w').write(text)\n    p.write_text(text)\n"
+        self.put(self.code, {"par.py": f"out = '{paper}/tables'\ndef write(\n    text,\n    out,\n):\n{write}",
+                             "loop.py": f"OUT = '{paper}/tables'\nfor n, OUT in jobs:\n    open(f'{{OUT}}/t1.tex', 'w').write(n)\n"})
+        for script in ("par.py", "loop.py"):
+            with self.subTest(script=script):
+                self.ol.web_append("tables/t2.tex", "WEB")
+                self.later(300)
+                self.assertEqual(self.run_in(self.code, f"python3 {script}"), 2)
+                self.hook("Read", "tables/t2.tex")
 
     def test_files_that_a_script_makes_and_the_command_copies(self):
         self.put(self.code, {"gen.py": "for n in names:\n    open(f'out/tables/{n}.tex', 'w').write('x')\n"})
