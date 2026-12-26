@@ -12,10 +12,12 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
   scripts that a command runs (Python, R, Stata, MATLAB, shell, PowerShell, batch files,
   notebooks and others, with the files next to them that they import, the Makefile and
   the Snakefile), and it recognises commands that change files in a folder or git
-  repository with LaTeX files in it, also when a linked project is one of its folders. It pulls
+  repository with LaTeX files in it, also when a project that you linked by hand is one
+  of its folders. It pulls
   first and blocks the command while there is a pulled file, which it would replace,
   that the agent has not read. A script that compiles the document gets the newest
-  text, too. File names that a script takes from its data stay invisible.
+  text, too. File names that a script takes from its data stay invisible. For MATLAB,
+  only the file named in the command is read, not the functions it calls from other files.
 - **Files that the same command had just made were not expected in a copy.** After
   `python3 gen.py && cp out/*.tex tables/`, only the files that `out/` had before were
   checked.
@@ -32,18 +34,22 @@ All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://sem
 - **Some web edits were lost without a report.** Overleaf replaces a file with what
   Dropbox uploads, so a web edit made while the agent works can still be lost; the
   tool reports that at a later check ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)).
-  In three cases it said nothing: when the agent's save reached Overleaf while the
-  tool was downloading the project; when a pull had replaced a local save, or
-  several quick ones, that Dropbox then still uploaded, which was pulled again as if
-  it came from another computer; and when more than about 25 newer entries were in the history by the
-  time of the next check. This costs one or two more short requests after some pulls.
+  In three cases it said nothing, and now it does:
+  - The agent's save reached Overleaf while the tool was downloading the project.
+  - A pull replaced text that had just been saved here, and Dropbox uploaded that text
+    afterwards. The tool took it for a save from another computer and pulled it back.
+    With several quick saves, it knows those that the hook saw, not quick saves in your
+    editor.
+  - More than about 25 newer entries were in the history by the time of the next check.
+
+  This costs one or two more short requests after some pulls.
 
 ### Changed
 
 - A script, `make` or `git pull` can now be blocked after a co-author's edit, until
   the agent has read the pulled files; so can a harmless script that only mentions a
-  LaTeX file or a folder with some. Python code that surely only reads is not. If a
-  file in it was deleted or renamed on Overleaf, it is blocked until the old local
+  LaTeX file or a folder with some. A Python script that surely only reads, and uses
+  only Python's own modules, is not. If a file in it was deleted or renamed on Overleaf, it is blocked until the old local
   copy is gone.
 - `sync --force` started in a subfolder of a project changes nothing and says so. It
   replaced the files of the whole project. Naming the subfolder was refused already.
