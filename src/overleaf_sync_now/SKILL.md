@@ -66,7 +66,7 @@ To switch to another Overleaf account, the user runs `overleaf-sync-now login --
 
 **Never ask the user to paste the session cookie into the chat, never put it on a command line, and never read `cookies.json`.** It grants full access to their Overleaf account, and a chat or an argument ends up in transcripts, logs and shell history. If the user pastes one anyway, don't repeat or use it. If it came from the browser they are using, they sign out of Overleaf there (Clear Sessions under Account Settings > Sessions ends every *other* session); then they run `login`.
 
-If `login` hits Google's *"This browser or app may not be secure"* page, the user sets an Overleaf password at https://www.overleaf.com/user/password/reset and signs in with email and password instead. Don't try to work around Google's check. Background: [docs/authentication.md](https://github.com/hanlulong/overleaf-sync-now/blob/v0.6.0/docs/authentication.md).
+If `login` hits Google's *"This browser or app may not be secure"* page, the user sets an Overleaf password at https://www.overleaf.com/user/password/reset and signs in with email and password instead. Don't try to work around Google's check. Background: [docs/authentication.md](https://github.com/hanlulong/overleaf-sync-now/blob/v0.7.0/docs/authentication.md).
 
 ## No network vs. bad login
 
@@ -96,4 +96,4 @@ If `overleaf-sync-now` itself is not found, the tool is not protecting anything:
 | `overleaf-sync-now install` / `uninstall` | Set up / remove the skill and hooks. |
 | `overleaf-sync-now login` / `setup` / `save-cookie` | Auth, run by the **user** in their own terminal. |
 
-When `status` lists Dropbox "conflicted copy" files, compare them with the live file and ask the user which text to keep; never delete one without asking. `hook` is the hook entry point; never run it by hand. More: [README](https://github.com/hanlulong/overleaf-sync-now#readme), [troubleshooting](https://github.com/hanlulong/overleaf-sync-now/blob/v0.6.0/docs/troubleshooting.md).
+When `status` lists Dropbox "conflicted copy" files, compare them with the live file and ask the user which text to keep; never delete one without asking. `hook` is the hook entry point; never run it by hand. More: [README](https://github.com/hanlulong/overleaf-sync-now#readme), [troubleshooting](https://github.com/hanlulong/overleaf-sync-now/blob/v0.7.0/docs/troubleshooting.md).

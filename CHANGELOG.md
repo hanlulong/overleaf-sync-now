@@ -2,7 +2,15 @@
 
 All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://semver.org/).
 
-## Unreleased
+## 0.7.0 — 2026-12-25
+
+Commands that name no LaTeX file, such as `python3 export.py`, `make` or
+`git pull`, are checked, too. Such a command can now be stopped until the agent
+has read a co-author's new text.
+
+**After upgrading, re-run `overleaf-sync-now install`** (`status` shows
+`Install: NEEDS ATTENTION` until you do): the skill has new instructions. The
+hooks themselves are the same as in 0.6.0.
 
 ### Fixed: text could be lost
 
