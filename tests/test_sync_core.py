@@ -4344,18 +4344,40 @@ class CommandWithoutNamesTests(SimTest):
         paper = self.folder.as_posix()
         self.put(self.code, {
             "path.py": f"PAPER = Path('{paper}')\nfor n in names:\n    (PAPER / 'tables' / f'{{n}}.tex').write_text('x')\n",
-            "Makefile": f"tables:\n\tpython3 gen.py\n\tcp out/tables/*.tex '{paper}/tables/'\n"})
-        for command in ("python3 path.py", "make tables", f"python3 gen.py; cp -r out/tables/ '{paper}/tables/'"):
+            "Makefile": f"tables:\n\tpython3 gen.py\n\tcp out/tables/*.tex '{paper}/tables/'\n", "gen.py": "open(f'out/tables/{n}.tex', 'w')\n"})
+        self.put(self.folder, {"code/rel.py": "for n in names:\n    open(f'tables/{n}.tex', 'w').write('x')\n",
+                               "code/up.py": "ROOT = Path(__file__).resolve().parent.parent\nfor n in names:\n    (ROOT / 'tables' / f'{n}.tex').write_text('x')\n"})
+        for folder, command in (
+                (self.code, "python3 path.py"), (self.code, "make tables"), (self.code, f"python3 gen.py; cp -r out/tables/ '{paper}/tables/'"),
+                (self.folder, "python3 code/up.py"),
+                # ... and the command names a file, too
+                (self.code, f"python3 path.py && head -5 '{paper}/tables/t1.tex'"), (self.code, f"make tables && ls '{paper}'/tables/*.tex"),
+                (self.code, f"python3 path.py && cd '{paper}' && latexmk -pdf main.tex"), (self.folder, "python3 code/rel.py && latexmk -pdf main.tex"),
+                (self.folder, "python3 code/rel.py > tables/t2.tex")):
             with self.subTest(command=command):
                 self.ol.web_append("refs.bib", "TYPING")
                 self.later(5)
-                self.assertEqual(self.run_in(self.code, command), 0)
+                self.assertEqual(self.run_in(folder, command), 0)
                 self.assertNotIn("TYPING", self.read("refs.bib"))
-        self.put(self.code, {"all.py": f"for f in Path('{paper}').rglob('*.tex'):\n    f.write_text(fix(f.read_text()))\n"})
-        self.ol.web_append("main.tex", "TYPING")
+        self.ol.web_append("tables/t1.tex", "TYPING")   # this one it may write
         self.later(5)
-        self.assertEqual(self.run_in(self.code, "python3 all.py"), 2)
-        self.assertIn("TYPING", self.read("main.tex"))
+        self.assertEqual(self.run_in(self.folder, "python3 code/rel.py && latexmk -pdf main.tex"), 2)
+        self.assertIn("TYPING", self.read("tables/t1.tex"))
+
+    def test_a_file_that_somebody_is_typing_in_and_the_command_may_write(self):
+        self.put(self.code, {"all.py": f"for f in Path('{self.folder.as_posix()}').rglob('*.tex'):\n    f.write_text(fix(f.read_text()))\n"})
+        self.put(self.folder, {".git/HEAD": "", "rel.py": "for n in names:\n    open(f'tables/{n}.tex', 'w').write('x')\n",
+                               "top.py": "t = open('main.tex').read()\nfor n in names:\n    open(f'{n}.tex', 'w').write('x')\n"})
+        for i, (folder, command) in enumerate((
+                (self.code, "python3 all.py"), (self.folder, "python3 ../../../../code/all.py; wc -l main.tex"), (self.folder, "python3 rel.py && git pull"),
+                (self.folder, "python3 top.py; head main.tex"), (self.folder, "python3 rel.py; bin/gen; ls main.tex"))):
+            with self.subTest(command=command):
+                self.ol.web_append("refs.bib", f"TYPING{i}")
+                self.later(5)
+                self.assertEqual(self.run_in(folder, command), 2)
+                self.assertIn(f"TYPING{i}", self.read("refs.bib"))
+                self.hook("Read", "refs.bib")
+                self.later(200)
 
     def test_text_that_was_pulled_earlier_and_not_read(self):
         """What a copied folder or a script names does not stand for all that the command changes."""

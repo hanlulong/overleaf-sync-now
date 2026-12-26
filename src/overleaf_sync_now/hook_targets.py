@@ -66,10 +66,12 @@ _SHELL_TOOLS = ("Bash", "PowerShell")
 #             a command that names no LaTeX file, may write files besides those in `paths`
 #   derived   the files in `paths` that a script or a copied folder names, and not
 #             the command itself
-#   into      with `unseen`, when the command itself names no LaTeX file: the folders
-#             that it or its script writes to, unless the script goes through LaTeX files
-HookPlan = namedtuple("HookPlan", "kind paths cwd folders whole shown in_place written glimpsed by_line anywhere here unseen derived into",
-                      defaults=((), False, (), False, (), (), False, True, True, False, (), ()))
+#   into      with `unseen`: ((folder, whether it may write every file in it), ...), the
+#             folders that the command and its scripts write to. Empty when one of them
+#             does not say where, or goes through LaTeX files
+#   direct    the files in `written` that the command itself writes, not a script
+HookPlan = namedtuple("HookPlan", "kind paths cwd folders whole shown in_place written glimpsed by_line anywhere here unseen derived into direct",
+                      defaults=((), False, (), False, (), (), False, True, True, False, (), (), ()))
 _NOT_OURS = HookPlan(None, [], None)
 
 # Limits that keep a hostile or huge command cheap. Past a limit the text
@@ -1197,7 +1199,11 @@ class _Command:
         self.unseen = False       # see HookPlan.unseen
         self.derived = set()      # files that a script or a copied folder names ...
         self.itself = set()       # ... and those that the command names, too
+        self.direct = set()       # the files that it writes itself
         self.bulk = False         # a script looks for LaTeX files, and may change what it finds
+        self.blind = False        # a program may write LaTeX files, and nothing says in which folder
+        self.placed = set()       # scripts that name the folders they write to ...
+        self.spots = False        # ... and whether the one that is read now has named one
         self.reading = 0          # it walks through a script now
         self.within = None        # the folders in which `find` looks for the files it changes
         self.dirs = [self.cwd]    # folders the next command may run in
@@ -1250,7 +1256,7 @@ class _Command:
     def merge(self, other):
         """Add what `other` found by reading the same text as another shell:
         every file either of them names, and the stricter of the two verdicts."""
-        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk"):
+        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk", "blind"):
             setattr(self, name, getattr(self, name) or getattr(other, name))
         for name in ("edits_only", "by_line", "ours"):
             setattr(self, name, getattr(self, name) and getattr(other, name))
@@ -1259,6 +1265,7 @@ class _Command:
             mine.update({path: value or mine.get(path, False) for path, value in theirs.items()})
         self.areas += other.areas
         self.derived |= other.derived
+        self.direct |= other.direct
         self.deleted += other.deleted
         self.kept += other.kept
         self.moves += other.moves
@@ -1719,6 +1726,7 @@ class _Command:
         if path in self.folders or (len(self.folders) < _MAX_WORDS and self.is_dir(path)
                                     and str(path) != os.path.normpath(str(self.cwd))):
             self.folders[path] = self.folders.get(path, False) or may_write
+            self.spots = self.spots or may_write
 
     def glob(self, value, dirs=None, names=False):
         """(matching LaTeX files, whether that is surely all of them). With
@@ -1859,15 +1867,19 @@ class _Command:
 
     # writes
 
-    def mark(self, how, paths, known, places=None):
+    def mark(self, how, paths, known, places=None, placed=False, scripted=()):
         """Record a write to `paths`: how is "edit", "lines" (an edit by line
         number), "delete" or "replace"; `known` is False when it may write other
-        LaTeX files as well: in the folders `places`, or anywhere (None)."""
+        LaTeX files as well: in the folders `places`, or anywhere (None). `placed`:
+        its text names the folders, but that these are all is not sure.
+        `scripted`: the paths that only a script names."""
         if not (paths or self.touches(places)):
             return False
         self.writes = self.vague = True
         self.edits_only = self.edits_only and how not in ("replace", "lines")
         self.by_line = self.by_line and how != "replace"
+        if not self.reading:
+            self.direct.update(p for p in paths if p not in scripted)
         for path in paths:
             self.add(path)
             if not self.made_folder and not self.is_dir(path.parent):
@@ -1876,6 +1888,7 @@ class _Command:
             self.whole = True
             self.unseen = self.unseen or not self.mentions
             self.anywhere = self.anywhere or places is None or not self.sure
+            self.blind = self.blind or not self.sure or places is None and not placed
             self.areas += places or []
             for place in places or ():
                 self.folder(place if self.is_dir(place) else place.parent, True)
@@ -2036,11 +2049,13 @@ class _Command:
         exact = known and not _found(_CODE_BUILDS_RE, stored)   # as far as the arguments and the script say
         if stored and self.mentions:   # its text can add files, but does not say that there are no others
             known = known and bool(found)
+        own_names, scripted = set(found), set()
         for text in texts:
             before = {f for f, may_write in self.folders.items() if may_write}
             paths, sure = self.code(text, [*dirs, *places], given, places) if text is stored else self.code(text, dirs, given)
             found, known, exact = found + paths, known and sure, exact and sure
             self.derived.update(paths if text is stored else ())
+            scripted.update(paths if text is stored else ())
             if (text is stored or text in own) and _found(_CODE_STDIN_RE, text):
                 known = exact = False   # `ls *.tex | python3 fix.py`
                 self.bulk = True
@@ -2055,7 +2070,7 @@ class _Command:
             found += [p for text in self.mentioned_scripts(prog, [*args, *texts]) for p in self.code(text, dirs)[0]]
         if others:
             self.mark("replace", [], False, list(dict.fromkeys(others)))
-        return self.mark("replace", list(dict.fromkeys(found)), known)
+        return self.mark("replace", list(dict.fromkeys(found)), known, placed=stored in self.placed, scripted=scripted - own_names)
 
     def save_script(self, files, texts, append=False):
         for path in (p for f in files if not _is_latex_path(f) for p in self.places(f)) if any(texts) else ():
@@ -2254,7 +2269,9 @@ class _Command:
         program, and whether it names no other (`f"{name}.tex"`)."""
         key = (text, tuple(dirs), tuple(args), tuple(places), tuple(self.dirs))
         if key not in self.known:   # one script can run a hundred times
+            self.spots = False
             self.known[key] = self.code_files(text, dirs, args, places)
+            self.placed.update([text] * self.spots)
         return self.known[key]
 
     def code_files(self, text, dirs, args, places):
@@ -3088,7 +3105,11 @@ class _Command:
             self.reading -= 1
             self.mentions = mentions
         self.dirs = saved
-        return self.unknown(prog, args, texts) if self.mentions or self.scripts else wrote
+        if self.mentions or self.scripts:
+            blind, found = self.blind, self.unknown(prog, args, texts)
+            self.blind = blind if wrote else self.blind   # its recipes have said where they write
+            return found
+        return wrote
 
     def declare(self, prog, args, texts, piped):
         """export / local / read ...: they set variables."""
@@ -3480,6 +3501,7 @@ def _shell_plan(tool, cmd, cwd):
         # A new folder: the one it is made in is not in `folders` when the command runs there.
         here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents and not a.is_dir() for a in areas)
     folders = tuple((p, may_write or command.anywhere) for p, may_write in command.folders.items())
+    filled = {command.plain_path(a if command.is_dir(a) else a.parent) for a in command.areas}
     shown = command.shown.items()
     return HookPlan(kind, list(command.paths), cwd, folders=folders,
                     whole=kind == "write" and command.whole, shown=tuple(p for p, all_of_it in shown if all_of_it),
@@ -3488,8 +3510,10 @@ def _shell_plan(tool, cmd, cwd):
                     glimpsed=tuple(p for p, all_of_it in shown if not all_of_it), by_line=command.by_line,
                     anywhere=command.anywhere or not command.whole, here=here,
                     unseen=command.unseen, derived=tuple(p for p in command.paths if p in command.derived - command.itself),
-                    into=() if named or command.bulk or command.edits_only or not command.unseen else
-                    tuple(p for p, may_write in command.folders.items() if may_write))
+                    into=() if command.blind or command.bulk or command.edits_only or not command.unseen else
+                    (*((p, True) for p in filled), *((p, not command.anywhere) for p, may_write in command.folders.items()
+                                                     if may_write and p not in filled)),
+                    direct=tuple(command.direct))
 
 
 def _hook_plan(data):

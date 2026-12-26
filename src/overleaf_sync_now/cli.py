@@ -5679,8 +5679,10 @@ def _hook_resolve(plan, tool):
     """Group what the call touches by project. Returns (projects, blocks,
     notes); projects is {sync key: {"pid", "folder", "targets": [files],
     "written": [those of them it may write], "named": whether the call itself
-    names one of them, "all": the guards must look at every LaTeX file, "areas":
-    the folders in the project that a script writes to, as far as they are known}}."""
+    names one of them, "direct": whether it writes one itself, "all": the guards
+    must look at every LaTeX file, "areas": the folders in the project that it or a
+    script writes to, "placed": whether these are known, so that it needs no file
+    outside of them but its targets}}."""
     is_write = plan.kind == "write"
     projects, blocks, notes = {}, [], []
     results, reported = {}, set()
@@ -5692,7 +5694,8 @@ def _hook_resolve(plan, tool):
     points += [(_real_path(p), "folder", plan.whole and may_write) for p, may_write in plan.folders]
     written = {_real_path(p) for p in written}
     named = {_real_path(p) for p in set(plan.paths) - set(plan.derived)}
-    into = {_real_path(p) for p in plan.into}
+    direct = {_real_path(p) for p in plan.direct}
+    into = {_real_path(p): all_of_it for p, all_of_it in plan.into}
     if plan.cwd is not None:
         points.append((_real_path(plan.cwd), "folder",
                        plan.whole and plan.here or not (plan.paths or plan.folders)))
@@ -5738,10 +5741,12 @@ def _hook_resolve(plan, tool):
             key = _sync_key(pid, folder)
             entry = projects.setdefault(key,
                                         {"key": key, "pid": pid, "folder": folder, "targets": [],
-                                              "written": [], "named": False, "all": False, "areas": set()})
+                                              "written": [], "named": False, "direct": False, "all": False,
+                                              "areas": set()})
             if what == "file":
                 entry["targets"].append(point)
                 entry["named"] = entry["named"] or point in named
+                entry["direct"] = entry["direct"] or point in direct
                 if point in written:
                     entry["written"].append(point)
             entry["all"] = entry["all"] or (is_write and what == "folder" and may_write)
@@ -5787,8 +5792,9 @@ def _hook_resolve(plan, tool):
                          f"may be stale; edits will be blocked until this is fixed.")
     for entry in projects.values():
         # f"{PAPER}/tables/{n}.tex" names PAPER as well, but `git pull` in PAPER changes all of it.
-        top = entry["areas"] & {None, "."}
-        entry["areas"] = set() if top and not plan.anywhere else entry["areas"] - top
+        top = {_real_path(entry["folder"]), *_real_path(entry["folder"]).parents}
+        entry["areas"] = {a for a in entry["areas"] if a not in (None, ".")}
+        entry["placed"] = bool(into) and not any(into.get(p) for p in top) and bool(entry["areas"] or not top & set(into))
         if unknown and not entry["all"]:
             # `cat <project>/main.tex; python3 fix.py` in another folder: the
             # script may write any file that the command names.
@@ -5982,15 +5988,15 @@ def _pending_block(entry, report, tool):
 def _wanted(entry, which="written"):
     """The files a call may write ("targets": or read), as paths in the project;
     None = any LaTeX file, when the command does not name its targets. One that
-    names some of them (`python3 x.py > table.tex`) needs only those pulled, but
-    names that only a script has (`python3 x.py`) do not stand for all it writes:
-    it needs all files in the folders it writes to, too."""
+    writes some of them itself (`python3 x.py > table.tex`) needs only those pulled,
+    but names in a script (`python3 x.py`) do not stand for all it writes: it needs
+    all files in the folders it writes to, or every file when they are not known."""
     inside = set()
-    if entry["all"] and not (which == "targets" and entry["written"] and entry["named"]):
-        if which != "targets" or not entry["areas"]:
+    if entry["all"]:
+        if which != "targets" or not (entry["placed"] or entry["direct"]):
             return None
         known = {*_known_digests(entry["key"]), *_left_files(entry["key"]), *_local_files(entry["folder"])}
-        inside = {rel for rel in known if any(rel.startswith(f"{area}/") for area in entry["areas"])}
+        inside = {rel for rel in known if entry["placed"] and any(rel.startswith(f"{area}/") for area in entry["areas"])}
     names = _overleaf_names(entry["key"], entry["folder"], entry[which], entry.get("report") or {})
     return {*names.values(), *inside} - {None}
 
