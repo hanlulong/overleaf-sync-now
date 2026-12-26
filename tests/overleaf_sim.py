@@ -170,6 +170,7 @@ class SimTest(unittest.TestCase):
         records = [{"id": PID, "name": "Paper", "trashed": False, "archived": False}]
         self.patch("time", self.clock.module)
         self.patch("fetch_updates", lambda pid: self.ol.updates())
+        self.patch("fetch_longer_history", lambda pid: self.ol.updates(page=200))
         self.patch("download_zip", lambda pid: self.ol.zip())
         self.patch("fetch_doc_versions", lambda pid, *a: self.ol.doc_versions(*a))
         self.patch("fetch_doc_authors", lambda pid, *a: self.ol.doc_authors(*a))

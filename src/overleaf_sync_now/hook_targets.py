@@ -16,8 +16,10 @@ _UNKNOWN. Anything not recognised counts as a possible write, and a write whose
 target is unknown sets HookPlan.whole.
 """
 import errno
+import functools
 import glob
 import itertools
+import json
 import os
 import pathlib
 import re
@@ -60,8 +62,17 @@ _SHELL_TOOLS = ("Bash", "PowerShell")
 #             written. Else only `written`, and folders with may_write: a `git
 #             pull` changes files in its own repository.
 #   here      with `whole`: so may the folder it runs in
-HookPlan = namedtuple("HookPlan", "kind paths cwd folders whole shown in_place written glimpsed by_line anywhere here",
-                      defaults=((), False, (), False, (), (), False, True, True))
+#   unseen    with `whole`: a script, a copy of files that the same command makes, or
+#             a command that names no LaTeX file, may write files besides those in `paths`
+#   derived   the files in `paths` that a script or a copied folder names, and not
+#             the command itself
+#   into      with `unseen`: ((folder, whether it may write every file in it), ...), the
+#             folders that the command and its scripts write to. Empty when one of them
+#             does not say where, or goes through LaTeX files
+#   direct    the files in `written` that the command itself writes, not a script. Empty
+#             when a script may write LaTeX files anywhere, as well
+HookPlan = namedtuple("HookPlan", "kind paths cwd folders whole shown in_place written glimpsed by_line anywhere here unseen derived into direct",
+                      defaults=((), False, (), False, (), (), False, True, True, False, (), (), ()))
 _NOT_OURS = HookPlan(None, [], None)
 
 # Limits that keep a hostile or huge command cheap. Past a limit the text
@@ -77,6 +88,8 @@ _MAX_DEPTH = 100      # open brackets
 _MAX_GLOBS = 200      # different patterns per command
 _MAX_DIRS = 8         # folders the next command may run in
 _MAX_TURNS = 1000     # rounds of loops and nested scripts per command
+_MAX_SCRIPTS = 12     # script files read from the disk per command; five times as many small ones
+_MAX_SCRIPT = 300_000 # bytes in one of them
 
 
 def _real_path(path):
@@ -131,6 +144,7 @@ def _env_value(name):
 
 # Text that only the shell can know. A real command cannot contain NUL.
 _UNKNOWN = "\0"
+_LISTED = "listed.file"   # stands for names from a list without LaTeX files: `$(git ls-files '*.py')`
 # What `$(mktemp)` stands for: nothing can be lost in a file that is new.
 _NEW_FILE = "/tmp/new-file-of-mktemp"
 # A quoted `*` or `{` is plain text. Quoted ones are swapped for Unicode
@@ -181,7 +195,9 @@ _ANSI_STOP_RE = re.compile(r"[\\']")
 class _Word:
     """One shell word as (kind, value, quoted) parts; kind is "text", "var"
     (a variable name), "default" (`${NAME:-text}`: name, operator and the
-    parts of the text), "dirname" (`$(dirname WORD)`: the parts of WORD),
+    parts of the text), "dirname" (`$(dirname WORD)`: the parts of WORD), "cd"
+    (the same for `$(cd WORD && pwd)`), "top" (the folder of the repository),
+    "list" (`$(ls WORD ...)`: the program and the parts of each word),
     "heredoc" (`"$(cat <<EOF ...)"`: its text), "sub" (unknown text; in
     `${NAME#text}` with its NAME) or "array" (a list of words)."""
     __slots__ = ("parts", "text", "bare")
@@ -380,10 +396,19 @@ class _Lexer:
                 self.word().add("var", "PWD", quoted)
             elif only and only[0].literal == "dirname" and len([w for w in only if w.literal != "--"]) == 2:
                 self.word().add("dirname", tuple(only[-1].parts), quoted)
+            elif frame.count == 2 and last and last.before in ("&&", ";") and last.words and last.words[0].literal == "pwd" and (
+                    isinstance(self.events[-3], _Segment) and [w.literal for w in self.events[-3].words[:1]] == ["cd"]):
+                self.word().add("cd", tuple(self.events[-3].words[-1].parts), quoted)   # `DIR=$(cd "$(dirname "$0")" && pwd)`
+            elif [w.literal for w in only] == ["git", "rev-parse", "--show-toplevel"]:
+                self.word().add("top", "", quoted)
+            elif [w.literal for w in only[:-1]] in (["which"], ["command", "-v"]) and only[-1].literal:
+                self.word().add("text", only[-1].literal, quoted)   # `PY=$(which python3)`
             elif [w.literal for w in only] == ["cat"] and len(last.bodies) == 1 and not last.redirects and (
                     quoted or parent.word and _ASSIGN_RE.fullmatch("".join(parent.word.text))):
                 text, final = last.bodies[0]   # `python3 -c "$(cat <<'E' ...)"`, `CODE=$(cat <<'E' ...)`
                 self.add(text.rstrip("\n"), True) if final else self.word().add("heredoc", text.rstrip("\n"), True)
+            elif only and only[0].literal in _LISTERS:
+                self.word().add("list", (only[0].literal, *(tuple(w.parts) for w in only[1:])), quoted)
             elif only and only[0].literal == "mktemp":
                 self.word().add("text", _NEW_FILE, quoted)
             elif self.ps and _joined_path(only):
@@ -707,8 +732,8 @@ class _Lexer:
             return i + 2
         m = _BASH_VAR_RE.match(text, i)
         if m:
-            name = m.group(1) or m.group(2)
-            self.word().add("var" if name else "sub", name or "", quoted)
+            name = m.group(1) or m.group(2) or (m.group()[1:] if m.group()[1:].isdigit() else "")
+            self.word().add("var" if name else "sub", name, quoted)
             return m.end()
         if text.startswith("${", i):
             word = self.word()
@@ -756,7 +781,7 @@ class _Lexer:
 def _choices_in(parts):
     """The variables and default values in the parts of a word."""
     for part in parts:
-        if part[0] == "dirname":
+        if part[0] in ("dirname", "cd"):
             yield from _choices_in(part[1])
         elif part[0] in ("var", "default"):
             yield part
@@ -861,6 +886,15 @@ _READ_ONLY_GIT = {
     # These change the repository, not the files in the folder.
     "add", "commit", "fetch", "push", "branch", "tag", "remote", "config", "init",
 }
+# The commands that change files in the folder, `co` as a usual short form, and their words that do not.
+_CHANGING_GIT = {
+    "pull", "merge", "rebase", "checkout", "co", "switch", "restore", "reset", "stash", "cherry-pick", "revert", "am",
+    "apply", "clean", "submodule", "read-tree", "checkout-index", "rm", "mv", "clone", "bisect", "mergetool", "filter-branch",
+    "filter-repo", "subtree", "sparse-checkout", "lfs", "svn",
+}
+_QUIET_GIT = {"stash": {"drop", "clear", "create", "store"}, "subtree": {"push", "split"}, "sparse-checkout": {"list"},
+              "submodule": {"status", "init", "summary", "sync"}, "bisect": {"log", "view", "visualize"},
+              "lfs": {"ls-files", "status", "install", "track", "env", "fetch", "push", "logs", "locks"}}
 # Programs that write a file only when an option or a word in their command
 # line says so: whether they only read, given (operands, options).
 _CURL_WRITES = {"-o", "-O", "-J", "-D", "-c", "-K", "--output", "--remote-name", "--remote-name-all", "--output-dir",
@@ -884,6 +918,7 @@ _COMPILERS = {"latexmk", "pdflatex", "xelatex", "lualatex", "latex", "platex", "
 _GREPS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
 _PRINTERS = {"cat", "head", "tail", "less", "more", "bat", "nl", "tac", "sed", "get-content", "gc", "type"}
 # Programs that pass on (part of) the text they are fed.
+_LISTERS = _GREPS | {"git", "find", "ls", "fd", "fdfind"}
 _FILTERS = _PRINTERS | _GREPS | {"tee", "tee-object", "fold", "column", "select-object", "select",
                                  "out-string", "out-host", "select-string", "sls"}
 # A command without a LaTeX extension is ours only if it can be one of these.
@@ -904,9 +939,60 @@ _STEADY = {"cd", "chdir", "pushd", "mkdir", "set", "export", "true", ":", "set-l
            "push-location"}
 _INTERPRETER_RE = re.compile(
     r"(?:python|pypy|perl|ruby|node|deno|bun|rscript|julia|php|lua|osascript|tclsh)[\d.]*"
-    r"|r|nodejs|ipython|uv|uvx|npx|poetry|pipenv|conda|pipx|hatch|pdm")
+    r"|r|py|nodejs|ipython|uv|uvx|npx|poetry|pipenv|conda|pipx|hatch|pdm")
+# Other programs that run the script they are given.
+_RUNNER_RE = re.compile(
+    r"(?:x?stata|statase|statamp)(?:-(?:mp|se|be|ic|64))*|matlab|octave|sas|jupyter|papermill|quarto|snakemake|pytest"
+    r"|torchrun|accelerate|sage|wolframscript|ts-node|tsx|just|mamba|micromamba|pixi|rye")
+_SCRIPT_EXT_RE = re.compile(r"\.(?:py|r|do|ado|jl|m|js|mjs|cjs|ts|rb|pl|lua|php|sh|bash|zsh|ps1|ipynb|qmd|rmd|smk|sas)$",
+                            re.IGNORECASE)
+# Tools that are given a script and do not run it.
+_CHECKERS = {"py_compile", "compileall", "black", "ruff", "mypy", "flake8", "pylint", "isort", "pyright", "bandit", "pyflakes",
+             "autopep8", "prettier", "eslint", "--check", "json.tool", "pip", "venv", "ast", "tokenize", "pydoc", "nbstripout",
+             "ty", "vulture", "yapf", "pycodestyle", "radon", "pre-commit"}
+# What a script takes from other files next to it: Python's imports, names in quotes, also
+# at the end of a command (`os.system("python3 export.py")`), and `do "$code/tables.do"`.
+_CODE_IMPORT_RE = re.compile(
+    r"^[ \t]*(?:from[ \t]+([\w.]*)[ \t]+import[ \t]+(\([\w,\s]*|[\w, \t]*)|import[ \t]+([\w., \t]+))"
+    r"|\bimport_module\([ \t]*[\"']([\w.]+)[\"']", re.MULTILINE)
+_SOURCE_EXT = r"\.(?:py|r|do|jl|m|js|mjs|cjs|ts|rb|pl|lua|sh|rmd|qmd|ipynb|json|ya?ml|toml|ini|cfg|env)"
+_CODE_SOURCES_RE = re.compile(
+    r"[\"']([^\"'\n]{1,300}%s)(?=[\"'\s;&|])"
+    r"|^[ \t]*(?:(?:qui(?:etly)?|cap(?:ture)?|noi(?:sily)?)[ \t]+|%%)*(?:do|run|include|!python3?)[ \t]+[\"']?([^\s\"',;()]{1,300})"
+    r"|(?:\brequire\([ \t]*|\bfrom[ \t]+)[\"'](\.{1,2}/[^\"'\n]{1,200})[\"']" % _SOURCE_EXT, re.IGNORECASE | re.MULTILINE)
+_SOURCE_RE = re.compile(r"\S+%s$" % _SOURCE_EXT, re.IGNORECASE)
+_CODE_PART_RE = re.compile(r"[\"']([\w.-]{1,60})/?(?:[\"']|\{\w+\}[\"'])")   # "code", f"code/{name}"
+_CODE_HOLE_RE = re.compile(r"[$#]?\{[^{}]*\}|%s|\$\w+")   # f"{name}.py", "$code/x.do"
+_CODE_JOINS_RE = re.compile(r"/\{\w+\}[\"']|\bhere\(|\bjoin(?:path)?\(|\bfile\.path\(|/[ \t]*[\"']")
+# Calls that read a file whose name they do not say.
+_CODE_READS = {"load_dotenv": ".env", "tar_make": "_targets.R"}
+# Code that asks where it is itself, and for a folder above that.
+_CODE_ITSELF_RE = re.compile(r"__file__|__FILE__|__dir(?:name)?|__DIR__|import\.meta|\bhere\(|commandArgs|rstudioapi|\$0|BASH_SOURCE")
+_CODE_ABOVE_RE = re.compile(r"\.parents?\b[^\n]{0,40}(?:\.parent\b|\[)|\bdirname\([^\n]{0,60}\bdirname\(|\.\.|\bpardir\b|\bhere\(")
+# Python that only looks: no sign of a write, and nothing imported that could hide one.
+_CODE_CHANGES_RE = re.compile(
+    r"write|save|dump|copy|move|rename|unlink|remove|rmtree|link_to|symlink|touch|truncate|subprocess|popen|system|spawn|exec|eval"
+    r"|shell|sink|import_|importlib|\bout(?:put)?\b|\bto_\w+\(|\bfile\s*=(?!\s*sys\.std(?:err|out)\b)"
+    r"|\bmode\s*=(?!\s*[\"']r[bt]?[\"'])|\bos\.replace\(|fdopen|fileio", re.IGNORECASE)
+_CODE_OPEN_RE = re.compile(r"(\.?)\bopen\b([ \t]*\()?")
+_CODE_TOKEN_RE = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|([(\[{])|([)\]}])|(,)""")
+_CODE_READING_RE = re.compile(r"\s*(?:(?:encoding|errors|newline|buffering)\s*=.*|(?:mode\s*=\s*)?[\"']r[bt]?[\"']\s*)?", re.DOTALL)
+# `self.cls` and `box.cls` in Python, but not "my.cls"
+_CODE_ATTRIBUTE_RE = re.compile(r"(?<=[\w)\]])\.cls\b(?![\"'}])")
+_READING_MODULES = {"re", "sys", "os", "pathlib", "glob", "collections", "json", "argparse", "itertools", "math", "csv",
+                    "string", "textwrap", "difflib", "datetime", "typing", "functools", "statistics", "__future__",
+                    "abc", "bisect", "calendar", "contextlib", "dataclasses", "decimal", "enum", "fnmatch", "fractions", "hashlib",
+                    "heapq", "html", "operator", "random", "time", "unicodedata", "warnings"}
 _OUTPUT_OPTION_RE = re.compile(r"-{1,2}o(?:ut(?:put)?(?:[-_]file)?)?", re.IGNORECASE)
 _OUTPUT_DIR_RE = re.compile(r"-[Cdo]|--?(?:out|dest|target|directory)[\w-]*", re.IGNORECASE)
+# A command without a LaTeX extension is also ours if it runs a script, or changes files without naming them: then the
+# script or the folder says whether LaTeX files are among them.
+_RUNS_RE = re.compile(
+    r"(?:^|[\s;&|(`{/\\\"'=])(?:%s|x?stata\S*|matlab|octave|sas|jupyter|papermill|quarto|snakemake|pytest|torchrun"
+    r"|accelerate|sage|wolframscript|ts-node|tsx|just|mamba|micromamba|pixi|rye|bash|sh|zsh|ksh|dash|pwsh|powershell"
+    r"|source|git|g?make|g?cp|g?mv|ln|rsync|scp|ditto|install|docker|podman|(?:g|bsd)?tar|unzip|rm|trash|g?sed|find"
+    r"|copy|move|copy-item|move-item|remove-item|cpi|mi|ri|cmd|robocopy|xcopy|expand-archive|set-content)(?:\.exe)?(?=[\s;&|)\"']|$)"
+    r"|(?:^|[\s;&|(])(?:\.\s|(?:\.{1,2}|~|[A-Za-z]:)?[\w.~-]*[/\\])" % _INTERPRETER_RE.pattern, re.IGNORECASE)
 # Whole names: prose is full of "out-of-sample" and "new-Keynesian".
 _PS_CMDLET_RE = re.compile(
     r"\b(?:(?:Get|Set|Add|Clear)-Content|(?:Get|Set|Copy|Move|New|Remove|Rename)-(?:Child)?Item|"
@@ -926,6 +1012,9 @@ _CODE_NAME_RE = re.compile(r"\"([^\"\n]*\.(?:%s))\"|'([^'\n]*\.(?:%s))'" % (("|"
                            re.IGNORECASE)
 # Not `//host/x`: on Windows looking that up goes to the network.
 _CODE_FOLDER_RE = re.compile(r"([\"'])(?!//)([/~.\w][^\n\"']{0,400})(?=\1)")
+# The same without quotes: `global paper /x/My Paper` and `cd ../paper` in Stata, `tables: /x/tables` in a config file.
+_CODE_BARE_RE = re.compile(r"^[ \t]*(?:gl(?:obal)?[ \t]+\w+|loc(?:al)?[ \t]+\w+|cd|(?:export[ \t]+|-[ \t]+)?[\w.-]+[ \t]*[:=])[ \t=]*"
+                           r"((?!//)(?:[\w.~-]*[/\\]|\.\.|[A-Za-z]:[/\\])[^\"'\n#,;()]{0,300})(?:#[^\n]*)?$", re.MULTILINE)
 _CODE_WORD_RE = re.compile(r"[^\s'\"<>|;&()`=,{}\[\]]+")
 # `Path.home() / "Dropbox" / "x.tex"`, f"{os.environ['HOME']}/Dropbox/x.tex":
 # code that asks for the home folder, what stands in front of the rest of a
@@ -986,7 +1075,50 @@ _PERL_S_RE, _RUBY_M_RE = (re.compile(
     % (c, c)) for c in "sm")
 # Code that goes through a folder writes files it does not name.
 _CODE_LISTS_RE = re.compile(
-    r"\b(?:iterdir|listdir|scandir|readdir(?:Sync)?)\(|\.walk\(|glob\(\s{0,9}(['\"])[^'\"\n]{0,200}\*\1")
+    r"\b(?:iterdir|listdir|scandir|readdir(?:Sync)?)\(|\.walk\(|glob\(\s{0,9}(['\"])[^'\"\n]{0,200}\*\1"
+    # R: `list.files(".", pattern = "[.]tex$")`, but not one for "[.]csv$"
+    r"|\blist\.(?:files|dirs)\((?![^\n]{0,200}pattern(?![^\n]{0,100}(?:tex|bib)))|\bdir_ls\(|\bDir\.(?:children|each_child|entries)\b"
+    r"|\bFile::Find\b|\bopendir\b")
+_CODE_ANY_RE = re.compile(r"\*\.(?:%s|\{[\w,]{0,40}\b(?:%s))\b" % (("|".join(LATEX_EXTS),) * 2), re.IGNORECASE)   # `sed -i s/a/b/ sections/*.tex`
+# Code that takes names from its standard input.
+_CODE_STDIN_RE = re.compile(r"\bstdin\b|\bSTDIN\b|\$<|<>|readFileSync\(0|(?<![.\w])input\(")
+# Code that copies whole folders, and a shell command in code that may do so.
+_CODE_COPIES_RE = re.compile(
+    r"\b(?:copytree|copy_tree|cpSync|copySync|cp_r|extractall|unpack_archive)\b|\brecursive\s{0,9}[=:]\s{0,9}(?:T\b|true)"
+    r"|[\"'`;&|]\s{0,9}(?:cp|gcp|rsync|ditto|tar|unzip|xcopy|robocopy|Copy-Item)[\"'`\s]", re.IGNORECASE)
+_CODE_COMMAND_RE = re.compile(
+    r"(?:cd|cp|gcp|mv|rm|mkdir|rsync|ditto|tar|unzip|xcopy|robocopy|(?:Copy|Move|Remove)-Item)\s", re.IGNORECASE)
+# Code that looks for the files that a document includes, r"\\input\{(.*?)\}", and
+# that writes files; code that asks for its arguments; code that copies a file.
+_CODE_INPUTS_RE = re.compile(r"(?:input|include(?!graphics)|subfile)[)|\w?:]{0,40}(?:\\s[*+?]{0,2})?(?:\\\\?\{|\[\{\])")
+_CODE_FINDS_RE = re.compile(   # not `print(re.findall(...))`
+    r"(?<!print\(re\.)(?<!len\(re\.)\b(?:findall|finditer|matchAll|g?regexpr|regmatches|str_match_all|str_extract_all)\b"
+    r"|\.scan\b")
+_CODE_SEEKS_RE = re.compile(   # `line.startswith("\\input{")`, `m.replace(/\\input\{(.*?)\}/g, f => ...)`, `if (/\\input\{(.*?)\}/)`
+    r"\b(?:start_?s?_?[wW]ith\??|split|partition)\(\s{0,9}r?[\"'`]\\{1,2}(?:input|include(?!graphics)|subfile)\b"
+    r"|(?:\b(?:match|search|exec|replace\w{0,3}|g?sub)\(\s{0,9}r?|\(|=~\s{0,9}|=\s{0,9})"
+    r"[\"'/`][.^\\s*]{0,9}(?:\(\??:?)?(?:input|include(?!graphics)|subfile)\b[^\n\"']{0,30}\{\(")
+_CODE_WRITES_RE = re.compile(r"[\"'][wax]b?\+?[\"']|\bwrite|\bcopy|\brename|\.replace\(\w")
+_CODE_ARGS_RE = re.compile(r"\bargv\b|\bARGV\b|\bcommandArgs\b|\bargparse\b|\bfileinput\b|\$[1-9@]")
+# JavaScript's `sections/${n}.tex`, and "tables" in f"{ROOT}/tables/{name}".
+_CODE_TEMPLATE_RE = re.compile(r"`[^`\n]{0,400}\$\{[^`\n]{0,400}\.(?:%s)`" % "|".join(LATEX_EXTS), re.IGNORECASE)
+# Code that can write files besides those that it names: a loop, a call of the shell, `name + ".tex"`.
+_CODE_BUILDS_RE = re.compile(
+    r"\b(?:for|while|foreach|forEach|[lsv]apply|p?map\w{0,5}|i?walk\w{0,2}|each\w{0,12}|times|do|system2?|exec\w{0,8}|subprocess|spawn\w{0,4}"
+    r"|shell|sh|glob\w{0,3}|copy\w{0,8}|move|rename|source|import_module|json\w{0,4}|yaml)\b|\\input|\W\.(?:%s)\b" % "|".join(LATEX_EXTS))
+_CODE_BELOW_RE = re.compile(r"[\"'`][$#]?\{[^{}\n]{1,80}\}/([^\"'`{}\n]{1,200})(?=([\"'`]|/[$#]?\{))")
+_CODE_START_RE = re.compile(r"[$#]?\{[^{}\s]{1,80}\}/")
+_CODE_ROOT_RE = re.compile(r"(?:[$#]?\{[^{}\n]{1,80}\}|\$\w+|`\w+'|%s)/")   # f"{PAPER}/a.tex", "$paper/a.tex"
+# `PAPER = Path("/x/Paper")`, `paper <- "/x/Paper"`, `global paper "/x/Paper"`: (name, name, quote, folder).
+_CODE_SET_RE = re.compile(
+    r"(?:\b(?:gl(?:obal)?|loc(?:al)?)[ \t]+(\w+)[ \t]+|(?<![\w.])(\w+)[ \t]*(?:=|<-)[ \t]*(?:[\w.]{0,30}\(|r)?)"
+    r"([\"'])([A-Za-z]:[\\/][^\"'`${}\n]{0,300}|[/~.\w][^\"'`$\\{}\n]{0,300})\3\)?(?:\.\w{1,20}\(\))?[ \t]*;?[ \t]*(?:(?:#|//)[^\n]*)?$", re.MULTILINE)
+_CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
+# Code that copies into a folder that only a name says: copytree("out", PAPER), f"cp -r out/. {P}/", ["cp", "-r", "out", P].
+_CODE_PUTS_RE = re.compile(
+    r"\b(?:shutil\.(?:copy\w*|move)|copy_?tree|cpSync|copyFileSync|file\.copy)\((?:[^()\n,]|\([^()\n]{0,200}\)){1,300},\s{0,9}[\w.]{1,80}\s{0,9}[,)]"
+    r"|[\"'`;&|]\s{0,9}(?:cp|gcp|mv|rsync|ditto)\s[^\"'`\n]{0,300}\s[$#]?\{[^{}\n]{1,80}\}/?\s{0,9}[\"'`;&|]"
+    r"|[\"'](?:cp|gcp|mv|rsync|ditto)[\"'][^\]\n]{0,300},\s{0,9}(?:str\()?[\w.]{1,80}\)?\s{0,9}\]")
 _AWK_STRING_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?')
 _AWK_PATTERN_RE = re.compile(r'(?s)"(?:\\.|[^"\\])*"?|/(?:\\.|[^/\\\n])+/')
 _MACRO_RE = re.compile(r"\\[A-Za-z]+\*?(?:\[[^\[\]{}\n]*\])?\{[^{}\n]*\}")
@@ -1078,8 +1210,24 @@ def _awk_writes(code):
 class _Command:
     """What a shell command does, collected one simple command at a time."""
 
-    def __init__(self, cwd, ps=False, windows=_WINDOWS):
+    def __init__(self, cwd, ps=False, windows=_WINDOWS, named=True):
         self.cwd, self.ps, self.windows = pathlib.Path(cwd), ps, windows
+        self.mentions = named     # the text mentions LaTeX files; else see touches()
+        self.hint = False         # ... or this simple command does
+        self.unseen = False       # see HookPlan.unseen
+        self.derived = set()      # files that a script or a copied folder names ...
+        self.itself = set()       # ... and those that the command names, too
+        self.direct = set()       # the files that it writes itself
+        self.bulk = False         # a script looks for LaTeX files, and may change what it finds
+        self.blind = False        # a program may write LaTeX files, and nothing says in which folder
+        self.beside = {}          # files that a script may write, though it does not name them in full
+        self.builds = False       # code in the command makes up names: f"sections/{n}.tex"
+        self.roams = False        # a script writes LaTeX files, and does not say in which folder
+        self.to_latex = False     # `python3 x.py > table.tex`
+        self.placed = set()       # scripts that name the folders they write to ...
+        self.spots = False        # ... and whether the one that is read now has named one
+        self.reading = 0          # it walks through a script now
+        self.within = None        # the folders in which `find` looks for the files it changes
         self.dirs = [self.cwd]    # folders the next command may run in
         self.visited = [self.cwd]
         self.sure = True          # False after a `cd` to an unknown folder
@@ -1091,6 +1239,7 @@ class _Command:
         self.lists = set()        # variables that hold several words at once
         self.fixed = {}           # the value each variable has in this round (see rounds)
         self.turns = self.matched = 0   # rounds, and files that globs matched, so far
+        self.walked = 0           # files and folders that latex_in() has seen
         self.functions, self.exported = set(), set()
         self.defined = set()      # functions whose body was read, or is being read
         self.vague = False        # some command wrote, or does so depending on `$1`, `$@`
@@ -1104,21 +1253,32 @@ class _Command:
         self.edits_only = True    # see HookPlan.in_place
         self.by_line = True       # see HookPlan.by_line
         self.paths, self.folders, self.shown = {}, {}, {}
+        self.crowded = set()      # folders with too many LaTeX files to list
         self.listed = set()       # folders a command reads or prints names from
         self.guessed = False      # a write takes its file name from such text
         self.printing = []        # (path, all of it?), if the rest of the pipeline prints it
         self.piped = []           # texts the previous command writes into the pipe
+        self.fed = []             # files whose text it writes there
+        self.others = False       # it lists files there, and none of them is a LaTeX file
+        self.unnamed = True       # no text so far mentions LaTeX files
+        self.walked_script = False
         self.deleted, self.kept = [], []
         self.moves = []           # (source files, where they go)
         self.may_restore = False  # it may put a deleted file back
         self.stats, self.globs, self.trees, self.entries = {}, {}, {}, {}
+        self.linked = set()       # folders with links to other folders in them
         self.scripts = {}         # {file: [what this command may have written into it]}
         self.started = ""         # the program that runs, as it was written
+        self.files = {}           # {script file: its text}, read from the disk
+        self.known = {}           # what code() and stored_script() found out
+        self.local = set()        # modules whose text was read
+        self.changed = set()      # folders in which this command has changed files; None: anywhere
+        self.filled = {}          # {file of a loop: its pattern}, when the command may have made more such files
 
     def merge(self, other):
         """Add what `other` found by reading the same text as another shell:
         every file either of them names, and the stricter of the two verdicts."""
-        for name in ("writes", "whole", "searches", "anywhere", "may_restore"):
+        for name in ("writes", "whole", "searches", "anywhere", "may_restore", "unseen", "bulk", "blind", "roams", "builds"):
             setattr(self, name, getattr(self, name) or getattr(other, name))
         for name in ("edits_only", "by_line", "ours"):
             setattr(self, name, getattr(self, name) and getattr(other, name))
@@ -1126,6 +1286,8 @@ class _Command:
         for mine, theirs in ((self.folders, other.folders), (self.shown, other.shown)):
             mine.update({path: value or mine.get(path, False) for path, value in theirs.items()})
         self.areas += other.areas
+        self.derived |= other.derived
+        self.direct |= other.direct
         self.deleted += other.deleted
         self.kept += other.kept
         self.moves += other.moves
@@ -1134,6 +1296,7 @@ class _Command:
 
     def run(self, text):
         lexer = _Lexer(text, self.ps, nesting=self.nesting).run()
+        self.unnamed = self.unnamed and not _LATEX_MENTION_RE.search(text)
         self.assigned.update(lexer.assigned)
         self.functions |= lexer.functions
         if not lexer.complete:
@@ -1168,11 +1331,11 @@ class _Command:
         if self.nesting >= _MAX_NESTING or self.turns > _MAX_TURNS:
             return self.mark("replace", [], False)
         before = self.writes
-        saved = (self.dirs, self.sure, self.steady, self.printing, self.piped, self.block, self.ps)
+        saved, hint = (self.dirs, self.sure, self.steady, self.printing, self.piped, self.block, self.ps), self.hint
         self.writes, self.ps, self.block, self.printing, self.piped = False, ps, 0, [], []
         self.nesting, self.hidden = self.nesting + 1, self.hidden + 1
         self.run(_plain(text))
-        self.nesting, self.hidden = self.nesting - 1, self.hidden - 1
+        self.nesting, self.hidden, self.hint = self.nesting - 1, self.hidden - 1, hint
         wrote, self.writes = self.writes, before or self.writes
         if stays:
             saved = (self.dirs, self.sure, *saved[2:])
@@ -1188,7 +1351,7 @@ class _Command:
         piped = segment.before == "|"
         if not piped:
             self.show()
-            self.piped = []
+            self.piped, self.fed, self.others = [], [], False
             self.steady = segment.before not in ("&&", "||") or (self.steady and segment.before == "&&")
         self.cases = segment.cases
         words = self.strip_keywords(list(segment.words))
@@ -1222,6 +1385,7 @@ class _Command:
         texts = [text if quoted else self.fill(text) for text, quoted in segment.bodies]
         texts += [_plain(v) for op, _, w in segment.redirects if op == "<<<" for v in self.values(w)]
         texts += [t for op, _, w in segment.redirects if op == "<" for v in self.values(w) for t in self.script(v)]
+        self.hint = not self.mentions and any(_LATEX_MENTION_RE.search(_plain(a)) for a in [*args, *env, *texts])
         self.name(env)
         if not args:   # `while read f; do ... done <<EOF`
             return self.name_lines(texts)
@@ -1238,11 +1402,22 @@ class _Command:
         if extra or prog == "cat" and self.hidden:   # `xargs ... <<EOF`, `D=$(cat <<EOF ...)`
             self.name_lines(texts)
         # `$RUN cp a b`, where RUN is `echo` or empty, can be two programs.
-        split = self.HANDLERS.get(prog) in self.BY_POSITION or any(p[0] in ("var", "default") for p in words[0].parts)
-        wrote = False
+        split = self.HANDLERS.get(prog) in self.BY_POSITION or _INTERPRETER_RE.fullmatch(prog) or any(p[0] in ("var", "default") for p in words[0].parts)
+        wrote, fed = False, [v for op, _, w in segment.redirects if op == "<" for v in self.values(w)] or self.fed
+        if not (prog in _SHELLS or _INTERPRETER_RE.fullmatch(prog) or _RUNNER_RE.fullmatch(prog)) or any(a[:1] != "-" for a in args):
+            fed = []   # `python3 < fix.py` and `cat fix.py | python3 -` run fix.py
+        self.walked_script = False
+        self.to_latex = any(op[0] == ">" and _is_latex_path(_plain(v)) for op, _, w in segment.redirects for v in self.values(w))
         for given in self.rounds(words, given) if split else (given,):
-            wrote |= self.program(*self.unwrap(given)[:2], texts, piped or extra, env)
+            wrote |= self.program(*self.unwrap([*given, *filter(self.on_disk, fed)])[:2], texts, piped or extra, env)
         self.harmless = words[0].literal is not None and prog in _READ_ONLY_PROGRAMS | _STEADY | _DECLARES
+        self.harmless = self.harmless or prog[:6] == "python" and args[:1] == ["-c"] and len(args) > 1 and (
+            _UNKNOWN not in args[1] and _only_looks(_plain(args[1]), True, set()))
+        # A script that was walked through has said itself what it changes. In a command that
+        # names LaTeX files, whatever can make one counts as a write.
+        if (wrote or not self.mentions) and not (self.harmless or self.walked_script) and None not in self.changed and (
+                self.HANDLERS.get(prog) not in (_Command.copy, _Command.remove)):
+            self.changed.add(None)
         self.vague = self.vague or not wrote and not self.harmless and any(_UNKNOWN in a for a in args)
         if cut and prog not in _READ_ONLY_PROGRAMS:   # `find <thousands of tests> -delete`
             wrote = self.mark("replace", [], False)
@@ -1260,6 +1435,8 @@ class _Command:
             self.printing += [(p, whole) for p in shown]
         self.piped = texts + ([" ".join(map(_plain, args))] if prog in ("echo", "printf") else
                               [t for a in args for t in self.script(a)] if prog == "cat" else [])
+        self.fed = args if prog == "cat" else []
+        self.others = self.lists_other(prog, args) or piped and self.others and prog in _FILTERS - {"sed"} | {"sort", "uniq"}
 
     def name_lines(self, texts):
         """Record the names in a list that a loop or `xargs` reads: one or
@@ -1298,6 +1475,16 @@ class _Command:
             first, path, self.started = script[0].partition("\n")[0], self.started, ""
             shell = first[:2] != "#!" or _SHELLS.intersection(re.split(r"[\s/]+", first))
             return self.program("sh" if shell else "python", [path, *args], texts, piped, env)
+        if re.search(r"[/\\]", self.started) and prog not in self.HANDLERS and prog not in _READ_ONLY_PROGRAMS and (
+                not _INTERPRETER_RE.fullmatch(prog)) and self.on_disk(self.started):
+            path, self.started = self.started, ""
+            if self.is_shell(path):
+                self.name(args)
+                wrote = self.shell_script(path, args=args)
+                if not self.mentions:
+                    return wrote
+            elif _LATEX_MENTION_RE.search(self.with_sources(path)) or _may_change_folders(self.with_sources(path)):
+                return self.unknown("python", [path, *args, *env], texts)
         if prog == "printf" and args[:1] == ["-v"] and args[1:]:
             self.declare(prog, args, texts, piped)
         if prog in self.HANDLERS:
@@ -1347,13 +1534,21 @@ class _Command:
             values = []
             for value in (v for w in words[2:] for v in self.values(w)):
                 if _is_pattern(value):
-                    for folder in self.dirs:
-                        found, known = self.glob(value, [folder], names=True)
-                        values += found + ([] if known else [_UNKNOWN])
+                    values += self.hits(value)
                 else:
                     values.append(_plain(value))
                     self.name([value])
         self.set(words[0].literal, values)
+
+    def hits(self, value):
+        """The names that a wildcard in a list stands for: `for f in *.tex`, `F=(*.tex)`."""
+        values = []
+        for folder in self.dirs:
+            found, known = self.glob(value, [folder], names=True)
+            values += found + ([] if known else [_UNKNOWN])
+            if self.may_fill(value):   # `python3 gen.py; for f in out/*; do cp $f PROJ; done`
+                self.filled.update((p, value) for f in found for p in self.places(f, [folder]))
+        return values
 
     # variables
 
@@ -1372,7 +1567,9 @@ class _Command:
             self.lists.add(m.group(1))
         else:
             values = self.values(rest)
-        self.set(m.group(1), [_plain(v) for v in values] + ([_UNKNOWN] if m.group(2) else []))
+        # "${F[@]}" after `F=(*.tex)` is the names, not the wildcard.
+        found = [n for v in values for n in (self.hits(v) if m.group(1) in self.lists and _is_pattern(v) and _ext_kind(v) != "other" else [_plain(v)])]
+        self.set(m.group(1), found + ([_UNKNOWN] if m.group(2) else []))
         return values
 
     def ps_assign(self, segment, words):
@@ -1463,8 +1660,23 @@ class _Command:
             elif kind == "dirname":
                 inner = _Word()
                 inner.parts = list(value)
-                choices.append([_UNKNOWN if _UNKNOWN in v else os.path.dirname(v.rstrip("/")) or
+                choices.append([_UNKNOWN if _UNKNOWN in v or _LISTED in v else os.path.dirname(v.rstrip("/")) or
                                 ("/" if v[:1] == "/" else ".") for v in self.values(inner)])
+            elif kind == "list":
+                words = []
+                for parts in value[1:]:
+                    inner = _Word()
+                    inner.parts = list(parts)
+                    words += self.values(inner)
+                choices.append([_LISTED if self.unnamed and self.lists_other(value[0], words) else _UNKNOWN])
+            elif kind == "top":
+                roots = [self.repository(d) for d in self.dirs] if self.sure else [None]
+                choices.append([str(r).translate(_QUOTED) if r and self.stat(r / ".git") else _UNKNOWN for r in roots])
+            elif kind == "cd":
+                inner = _Word()
+                inner.parts = list(value)
+                choices.append([_UNKNOWN if _UNKNOWN in v or not self.sure else str(self.plain_path(p)).translate(_QUOTED)
+                                for v in self.values(inner) for p in self.places(v)])
             elif kind == "heredoc":
                 choices.append([self.fill(value).translate(_QUOTED)])
             else:
@@ -1527,14 +1739,14 @@ class _Command:
         found = dict.fromkeys(hit for d in self.dirs for hit in self.glob(value, [d], names=True)[0])
         return [hit.translate(_QUOTED) for hit in found] or [value]
 
-    def folder_of(self, value):
+    def folder_of(self, value, places=()):
         """The existing folders a word names, up to its first part with a
         wildcard or with text that only the shell knows."""
         if len(value) > _MAX_PATH:
             return []
         if _UNKNOWN in value or _is_pattern(value) and not self.exists(value):
             value = re.match(r"(?:[^*?\[\0]*[/\\])?", value).group()
-        return [p for p in self.places(value) if self.is_dir(p)] if value not in ("", ".", "./") else []
+        return [p for p in self.places(value, [*self.dirs, *places]) if self.is_dir(p)] if value not in ("", ".", "./") else []
 
     @staticmethod
     def plain_path(path):
@@ -1545,6 +1757,7 @@ class _Command:
         if path in self.folders or (len(self.folders) < _MAX_WORDS and self.is_dir(path)
                                     and str(path) != os.path.normpath(str(self.cwd))):
             self.folders[path] = self.folders.get(path, False) or may_write
+            self.spots = self.spots or self.spots is not None and may_write
 
     def glob(self, value, dirs=None, names=False):
         """(matching LaTeX files, whether that is surely all of them). With
@@ -1636,6 +1849,7 @@ class _Command:
             for path in found:
                 if self.stat(path) or not re.search(r"\s", _plain(value)):
                     self.add(path)
+                    self.itself.update([path] * (not self.reading))
             for part in self.variants(value):
                 for folder in self.folder_of(part) if part[:1] != "-" else ():
                     self.folder(folder)
@@ -1644,6 +1858,8 @@ class _Command:
     def add(self, path):
         if path in self.paths or len(self.paths) < _MAX_MATCHES * 3:
             self.paths[path] = None
+            if self.reading:
+                self.derived.add(path)
         else:
             self.whole = self.anywhere = True
 
@@ -1682,20 +1898,28 @@ class _Command:
 
     # writes
 
-    def mark(self, how, paths, known, places=None):
+    def mark(self, how, paths, known, places=None, placed=False, scripted=()):
         """Record a write to `paths`: how is "edit", "lines" (an edit by line
         number), "delete" or "replace"; `known` is False when it may write other
-        LaTeX files as well: in the folders `places`, or anywhere (None)."""
+        LaTeX files as well: in the folders `places`, or anywhere (None). `placed`:
+        its text names the folders, but that these are all is not sure.
+        `scripted`: the paths that only a script names."""
+        if not (paths or self.touches(places)):
+            return False
         self.writes = self.vague = True
         self.edits_only = self.edits_only and how not in ("replace", "lines")
         self.by_line = self.by_line and how != "replace"
+        if not self.reading:
+            self.direct.update(p for p in paths if p not in scripted)
         for path in paths:
             self.add(path)
             if not self.made_folder and not self.is_dir(path.parent):
                 known = False   # nothing can be written there: we misread it
         if not known or not paths:
             self.whole = True
+            self.unseen = self.unseen or not self.mentions
             self.anywhere = self.anywhere or places is None or not self.sure
+            self.blind = self.blind or not self.sure or places is None and not placed
             self.areas += places or []
             for place in places or ():
                 self.folder(place if self.is_dir(place) else place.parent, True)
@@ -1708,6 +1932,21 @@ class _Command:
         for folder in self.dirs + [d for name in self.used for d in self.var_dirs.get(name, [])]:
             self.folder(folder, True)
         return True
+
+    def touches(self, folders=()):
+        """Whether a write without a known target can be one to a LaTeX file. A
+        command that mentions none (`npm test`, `cp -r new/ PROJ`) counts only
+        where something says so: a word, or LaTeX files in the folder it changes."""
+        if self.mentions or self.hint:
+            return True
+        home = self.plain_path(_expand_user("~"))   # `"$DIR/x"` with an unset DIR is not a write to all of the disk
+        return any(self.is_dir(f) and self.has_latex(f) for f in map(self.plain_path, folders or ())
+                   if f not in (home, *home.parents))
+
+    def replaces(self, values):
+        """`grep -rl a . | xargs sed -i s/a/b/`: files that only the shell knows."""
+        if any(_UNKNOWN in v for v in values) and not self.others:
+            self.hint = self.touches(self.dirs if self.within is None else self.within)
 
     def wrote(self, how, values):
         """Record a write to the files in `values`. False (and nothing is
@@ -1725,6 +1964,7 @@ class _Command:
         self.guessed = self.guessed or _UNKNOWN in value
         for folder in self.folder_of(value):
             self.folder(folder, True)
+            self.hint = self.hint or _UNKNOWN in value and self.touches([folder])   # `cp "$f" "PROJ/tables/$name"`
 
     def redirect(self, op, word):
         values = self.values(word)
@@ -1734,7 +1974,12 @@ class _Command:
             if op != "<<<":
                 self.name(values)
             return False
-        return self.wrote("edit" if op.startswith(">>") else "replace", values)
+        for value in values:   # `cat > out/a.tex <<EOF`, then `cp -r out PROJ`
+            self.changed |= {None} if _UNKNOWN in value else set(map(self.plain_path, self.places(value)))
+        hint, self.hint = self.hint, any(_ext_kind(v) == "latex" for v in values)
+        wrote = self.wrote("edit" if op.startswith(">>") else "replace", values)
+        self.hint = hint
+        return wrote
 
     def is_expression(self, word, segment):
         """PowerShell: `$x.Length`, `'text'`, `(...) -replace ...`, but not
@@ -1787,6 +2032,10 @@ class _Command:
         self.used |= self.exported
         own = self.written_script(args)
         texts = [*texts, *own]
+        stored, places = ("", ()) if own else self.stored_script(prog, args, texts)
+        if stored:
+            self.hint = self.hint or bool(_LATEX_MENTION_RE.search(stored))
+            texts.append(stored)
         inline = bool(texts)
         found, folders = [], [d for name in sorted(self.exported) for d in self.var_dirs.get(name, [])]
         elsewhere = []   # the folders it is told to write into
@@ -1827,26 +2076,48 @@ class _Command:
                     name = re.split(r"[/\\:=]", text)[-1]
                     found += [folder / name] * (_is_latex_path(name) and not _is_pattern(arg))
                     others += [folder] * self.has_latex(folder)
+        given = [_plain(a) for a in args if _is_latex_path(a) and len(a) <= _MAX_PATH]
+        exact = known and not _found(_CODE_BUILDS_RE, stored)   # as far as the arguments and the script say
+        if stored and self.mentions:   # its text can add files, but does not say that there are no others
+            known = known and bool(found)
+        own_names, scripted = set(found), set()
         for text in texts:
-            paths, sure = self.code(text, dirs)
-            found, known = found + paths, known and sure
+            before = {f for f, may_write in self.folders.items() if may_write}
+            if text is stored:   # what a script seems to write, too; code in the command names it itself
+                paths, sure = self.code(text, [*dirs, *places], given, places)
+                paths = [*paths, *self.beside.get(text, ())]
+            else:
+                paths, sure = self.code(text, dirs, given)
+                self.builds = self.builds or inline and not sure and any(
+                    _CODE_HOLE_RE.search(m.group()) for m in _CODE_NAME_RE.finditer(text))
+            found, known, exact = found + paths, known and sure, exact and sure
+            self.derived.update(paths if text is stored else ())
+            scripted.update(paths if text is stored else ())
+            if (text is stored or text in own) and _found(_CODE_STDIN_RE, text):
+                known = exact = False   # `ls *.tex | python3 fix.py`
+                self.bulk = True
+            if not (self.mentions or self.hint) and (text is stored or _may_change_folders(text)):
+                self.hint = self.touches([f for f, may_write in self.folders.items() if may_write and f not in before])
         if inline:
             for folder in folders:
                 self.folder(folder, True)
         known = known and bool(found)
+        self.unseen = self.unseen or bool(stored) and not (exact and found)
         if not own:
             found += [p for text in self.mentioned_scripts(prog, [*args, *texts]) for p in self.code(text, dirs)[0]]
         if others:
             self.mark("replace", [], False, list(dict.fromkeys(others)))
-        return self.mark("replace", list(dict.fromkeys(found)), known)
+        self.roams = self.roams or not (known or stored in self.placed or self.to_latex) and bool(_LATEX_MENTION_RE.search(stored))
+        return self.mark("replace", list(dict.fromkeys(found)), known, placed=stored in self.placed, scripted=scripted - own_names)
 
     def save_script(self, files, texts, append=False):
         for path in (p for f in files if not _is_latex_path(f) for p in self.places(f)) if any(texts) else ():
             known = self.scripts.setdefault(path, [])
             if append and known or len(known) >= _MAX_DIRS:
-                known[:] = ["\n".join([old, *texts]) for old in known]
+                more = "\n".join(["", *texts])   # `cat "$a" >> "$b"`, over and over, can double both
+                known[:] = [old + more * (len(old) + len(more) <= _MAX_SCRIPT // 5) for old in known]
             else:
-                known += [t for t in texts if t not in known]
+                known += [t for t in texts if t not in known and len(t) <= _MAX_SCRIPT]
 
     def script(self, value):
         """What this command wrote into the file `value`: every text it may hold."""
@@ -1866,6 +2137,191 @@ class _Command:
                 return text
         return []
 
+    # scripts that are on the disk already
+
+    def on_disk(self, value):
+        """The text of the script file `value`, "" for anything else."""
+        for path in self.places(value) if _UNKNOWN not in value else ():
+            found = self.stat(path)
+            if found and (found.st_mode & 0o170000) == 0o100000 and not _is_latex_path(path):
+                return self.file_text(self.plain_path(path), found.st_size)
+        return ""
+
+    def file_text(self, path, size):
+        notebook = path.suffix.lower() == ".ipynb"
+        if path not in self.files:
+            self.files[path] = ""
+            if size <= _MAX_SCRIPT * (10 if notebook else 1) and (len(self.files) <= _MAX_SCRIPTS or (
+                    len(self.files) <= 5 * _MAX_SCRIPTS and sum(map(len, self.files.values())) <= _MAX_SCRIPT)):
+                try:
+                    data = path.read_bytes()
+                    self.files[path] = _notebook_code(data) if notebook else (
+                        "" if b"\0" in data[:4096] else data.decode("utf-8", "replace"))
+                except Exception:
+                    pass   # no right to read it, it is gone, or it is no notebook
+        return self.files[path]
+
+    def listing(self, folder):
+        """The names in a folder, in small letters."""
+        if folder not in self.entries:
+            try:
+                self.entries[folder] = {n.lower() for n in os.listdir(folder)}
+            except (OSError, ValueError):
+                self.entries[folder] = set()
+        return self.entries[folder]
+
+    def with_sources(self, value, text=None):
+        """The text of a script and of the files that it imports or names, next to
+        it or to the file that names them: `from config import PAPER`, `source("paths.R")`."""
+        key = ("sources", value, *self.dirs)
+        if text is None and key in self.known:
+            return self.known[key]
+        texts = [self.on_disk(value) if text is None else text]
+        first = [f for p in self.places(value) if value for f in self.plain_path(p).parents[:2]]
+        homes, seen = [()], set()
+        for code, home in zip(texts, homes, strict=False):   # both grow
+            folders = list(dict.fromkeys([*home, *first, *self.dirs, *(d / "src" for d in self.dirs)]))
+            for name, module in _source_names(code):
+                start = re.split(r"[/\\]", name)[0].lower()
+                for folder in folders:
+                    if start not in ("", ".", "..", "~") and ":" not in start and start not in self.listing(folder):
+                        continue
+                    path = self.plain_path(folder / _expand_user(name))
+                    # Half of the lookups are for what the command itself names.
+                    if path in seen or len(texts) >= 5 * _MAX_SCRIPTS or len(self.stats) > _MAX_STATS // 2:
+                        continue
+                    seen.add(path)
+                    found = self.stat(path)
+                    if found and (found.st_mode & 0o170000) == 0o100000:
+                        # A module that was not read may write: `importlib` keeps _only_looks from trusting it.
+                        texts.append(self.file_text(path, found.st_size) or "# importlib" * bool(module and found.st_size))
+                        homes.append(tuple(path.parents[:2]))
+                        self.local.add(module)
+        text, whole = "\n".join(filter(None, texts)), text is None
+        if whole:
+            self.known[key] = text
+        return text
+
+    def is_shell(self, value):
+        """Whether a file that is started by its name is a shell script."""
+        text = self.on_disk(value)
+        first = text.partition("\n")[0]
+        return bool(text) and (first[:2] != "#!" or bool(_SHELLS.intersection(re.split(r"[\s/]+", first))))
+
+    def shell_script(self, value, stays=False, args=()):
+        """Walk through a shell script that is there. Each of its commands counts
+        only if it touches a LaTeX file, whatever the others mention."""
+        text, kind = self.on_disk(value), _plain(value)[-4:].lower()
+        path = str(self.plain_path(next(filter(self.stat, self.places(value)), value)))
+        given = {"BASH_SOURCE": [path], "psscriptroot": [os.path.dirname(path)], **({} if stays else {"0": [path]})}
+        if kind in (".bat", ".cmd"):
+            text = _batch_as_ps(text, os.path.dirname(path))
+        # In a function, or after `shift`, "$1" is something else.
+        given.update((str(i), [_plain(a), _UNKNOWN]) for i, a in enumerate(args[:9], 1))
+        saved = {name: self.vars.get(name) for name in given}
+        self.vars.update(given)
+        named, self.mentions = self.mentions, False
+        self.reading += 1
+        wrote = bool(text) and self.nested(text, kind in (".ps1", ".bat", ".cmd"), stays)
+        self.reading -= 1
+        self.mentions = named
+        self.vars.update(saved)
+        for name in [n for n, v in saved.items() if v is None]:
+            del self.vars[name]
+        self.walked_script = bool(text) and not named
+        return wrote
+
+    def script_names(self, prog, args):
+        """The scripts on the disk that a program is told to run."""
+        runs = _INTERPRETER_RE.fullmatch(prog)
+        if not runs and not _RUNNER_RE.fullmatch(prog) or {"--collect-only", "--co"} & set(args) or (
+                prog == "snakemake" and any(re.match(r"-[A-Za-z]*n[A-Za-z]*$|--dry", a) for a in args)) or (
+                # Jupyter shows a notebook, unless it is told to run it.
+                "nbconvert" in args[:2] or prog == "jupyter" and args[:1] in (["lab"], ["notebook"], ["trust"])) and (
+                not any("xecute" in a for a in args)):
+            return None
+        found, several = [], prog in ("jupyter", "quarto", "pytest")
+        for before, arg in zip(["", *args], args, strict=False):
+            if arg in _CHECKERS and not found and not before.startswith("--with"):
+                return None
+            names, every = [arg, *[arg + ".do"] * (before == "do")], False
+            if runs and before == "-m":   # python3 -m scripts.export
+                module = arg.replace(".", "/")
+                bases = ["", "src/", *(a.rstrip("/") + "/" for a in args if a is not arg and self.folder_of(a))]   # PYTHONPATH=lib
+                names = [f"{base}{module}{end}" for base in bases[:_MAX_DIRS] for end in (".py", "/__main__.py")]
+            elif prog in ("matlab", "octave") and before in ("-batch", "-r", "--eval"):   # matlab -batch "make_tables"
+                names, every = [w + ".m" * (w[-2:] != ".m") for w in re.findall(r"[\w./]+", _plain(arg))[:_MAX_WORDS]], True
+            elif _is_pattern(arg):
+                names, every = self.expand(arg), True
+            anything = runs or before in ("-s", "--snakefile")
+            some = [n for n in names if n[:1] != "-" and (anything or _SCRIPT_EXT_RE.search(n)) and self.on_disk(n)]
+            some = some[:_MAX_WORDS if every else 1]
+            ended = any(map(_SCRIPT_EXT_RE.search, some))
+            if ended or not found:   # not the .env of `uv run --env-file .env python x.py`
+                found += some
+            if ended and not several:
+                break
+        if prog == "snakemake" and not found:
+            found = [n for n in ("Snakefile", "snakefile", "workflow/Snakefile") if self.on_disk(n)][:1]
+        return found
+
+    def stored_script(self, prog, args, texts):
+        """(the text of the script that a program runs, or of what the code given to
+        it imports, if it can change LaTeX files; the folders it may start from)."""
+        values = self.script_names(prog, args)
+        if values is None:
+            return "", ()
+        key = ("script", self.mentions or self.hint, *values, *self.dirs)
+        if values and key in self.known:
+            return self.known[key]
+        if values:
+            text = "\n".join(map(self.with_sources, values))
+            python = values[-1].lower().endswith((".py", ".ipynb"))
+            if python:
+                text = _CODE_ATTRIBUTE_RE.sub("", text)
+            text = self.with_folders(text)
+            if values[-1].lower().endswith(".do"):
+                text = re.sub(r"`(\w+)'", r"{\1}", text)   # "/x/Paper/tables/`v'.tex"
+        else:   # what the code given to it imports
+            code = "\n".join([*texts, *(_plain(a) for a in args if re.search(r"[\s;(]", _plain(a)))])
+            text = self.with_sources("", code)[len(code):] if _INTERPRETER_RE.fullmatch(prog) and code else ""
+        places = []
+        if not (_LATEX_MENTION_RE.search(text) or _may_change_folders(text)
+                or (self.mentions or self.hint) and _CODE_ARGS_RE.search(text)):
+            text = ""
+        elif (values and (python or not _SCRIPT_EXT_RE.search(values[-1])) and values[-1][-6:].lower() != ".ipynb"
+              and _only_looks(text, python, self.local)):
+            self.searches, text = True, ""
+        elif values:
+            folders = [self.plain_path(self.places(v)[0]).parent for v in values]
+            # A notebook runs in its own folder.
+            if _CODE_ITSELF_RE.search(text) or re.search(r"\.(?:ipynb|[qr]md)$", values[-1], re.IGNORECASE):
+                places = [*folders, *([p for f in folders for p in (f.parent, f.parent.parent)] if _CODE_ABOVE_RE.search(text) else [])]
+        self.known[key] = text, list(dict.fromkeys(places))
+        return self.known[key]
+
+    def with_folders(self, text):
+        """The text of a script with the folder in place of a variable that holds it:
+        "$paper/tables/a.tex", f"{PAPER}/tables/a.tex", "`out'/a.tex"."""
+        text = text.replace("\r\n", "\n")
+        for _ in range(3 * (len(text) < 100_000)):   # `global tables "$paper/tables"`
+            folders, old = {}, text
+            for m in itertools.islice(_CODE_SET_RE.finditer(text), 20):
+                folders.setdefault(m.group(1) or m.group(2), []).append(m.group(4).rstrip("/\\"))
+            for name, values in folders.items():
+                used = re.compile(rf"(?:[$#]?\{{{name}\}}|\${name}|`{name}')(?=/)")
+                there = {v for v in values if v and self.folder_of(v.translate(_QUOTED))}
+                # Nothing else may give it a value: not `PAPER = sys.argv[1]`, a loop or a parameter.
+                if len(there) == 1 and used.search(text) and len(values) == len(re.findall(
+                        rf"\b(?:gl(?:obal)?|loc(?:al)?|as)[ \t]+{name}\b|->[ \t]*{name}\b"
+                        rf"|\b{name}\b[ \t]*(?:,[^=\n]{{0,200}})?(?:[-+*/|]?=(?!=)|<-|:)", text)) and not re.search(
+                        rf"\bfor\w*[ \t(]+(?:\w+[ \t]*,[ \t(]*){{0,5}}{name}\b|\b(?:args|syntax|gettoken)\b[^\n]{{0,300}}\b{name}\b"
+                        rf"|\b(?:def|function|lambda)\b(?:[^\n]{{0,300}}|[^()]{{0,80}}\([^)]{{0,600}})\b{name}\b", text):
+                    text = used.sub(lambda _, v=min(there): v, text)
+            if text == old:
+                break
+        return text
+
     def mentioned_scripts(self, prog, texts):
         """Texts it wrote into files that a program may read: `python3 -m fix`,
         `exec(open("fix.py").read())`, `make`."""
@@ -1873,15 +2329,41 @@ class _Command:
         return [t for path, found in self.scripts.items() for t in found
                 if path.name in words or path.stem in words or path.name.lower() == prog + "file"]
 
-    def code(self, text, dirs):
+    def code(self, text, dirs, args=(), places=()):
         """The existing LaTeX files named in program text or in names fed to a
         program, and whether it names no other (`f"{name}.tex"`)."""
+        key = (text, tuple(dirs), tuple(args), tuple(places), tuple(self.dirs))
+        if key not in self.known:   # one script can run a hundred times
+            self.spots = False
+            self.known[key] = self.code_files(text, dirs, args, places)
+            self.placed.update([text] if self.spots and not (_CODE_PUTS_RE.search(text) or _climbs(text)) else ())
+        return self.known[key]
+
+    def code_files(self, text, dirs, args, places):
+        script = text
         self.turns += len(text) // _MAX_PATH
         if self.turns > _MAX_TURNS:
             return [], False
+        included = _CODE_WRITES_RE.search(text) and (
+            _CODE_INPUTS_RE.search(text) and _CODE_FINDS_RE.search(text) or _CODE_SEEKS_RE.search(text))
         text, modes = _CODE_MODE_RE.subn(r"\1", _MACRO_RE.sub(" ", text))
+        more = included or _CODE_TEMPLATE_RE.search(text)   # it writes other files, too
+        beside = []
         found, known, dirs = {}, not modes and not _CODE_LISTS_RE.search(text), list(dirs)
         strings = list(dict.fromkeys(m.group(2) for m in itertools.islice(_CODE_FOLDER_RE.finditer(text), 200)))
+        strings += [m.group(1).strip() for m in itertools.islice(_CODE_BARE_RE.finditer(text), 200)]
+        copies, asks = _CODE_COPIES_RE.search(text), _CODE_ARGS_RE.search(text)
+        given = () if asks else set(map(self.plain_path, dirs))   # folders that it was only started with
+        below = [m.group(1) for m in itertools.islice(_CODE_BELOW_RE.finditer(text), 200) if copies or "{" in m.group(2)]
+        # `os.system("cp -R new/ tables/")`, f"cp -R {SRC}/. {ROOT}/tables/"
+        commands = [s for s in strings if _CODE_COMMAND_RE.match(s)]
+        for word in (w for command in commands for w in re.split(r"[\s;&|()]+", command)):
+            if len(below) > _MAX_MATCHES:
+                more = True
+                break
+            below += [_CODE_START_RE.sub("", word)] * (word[:1] not in ("-", ""))
+        if copies:   # ROOT + "/tables"
+            below += [s.lstrip("/") for s in strings if s[:1] == "/" and not self.is_dir(pathlib.Path(s))]
         above = [d.parent for d in self.dirs] if _CODE_PARENT_RE.search(text) else []   # `Path.cwd().parent`
         home = _expand_user("~") if _CODE_HOME_RE.search(text) else "~"
         if home != "~":
@@ -1906,38 +2388,92 @@ class _Command:
         into = []
         for name in strings:
             # `PROJ/*.tex` and f"PROJ/{name}.tex" name the folder PROJ.
-            head = re.match(r"(?:[^*?\[{%]*[/\\])?", name).group() if re.search(r"[*?\[{%]", name) else ""
-            folders = self.folder_of(name.translate(_QUOTED))
+            head = re.match(r"(?:[^*?\[{%$`]*[/\\])?", name).group() if re.search(r"[*?\[{%$`]", name) else ""
+            folders = self.folder_of(name.translate(_QUOTED), places)   # HERE / "../paper/tables"
             into += folders
-            for folder in folders or self.folder_of(head.translate(_QUOTED)):
+            for folder in folders or self.folder_of(head.translate(_QUOTED), places):
                 self.folder(folder, True)
                 dirs.append(folder)
         # `Path("PROJ") / "sections" / "intro.tex"` is not ./sections/intro.tex.
         starts = [d for d in dict.fromkeys(map(self.plain_path, dirs)) if d not in self.dirs]
         within = self.joined(starts, strings)
+        for folder in within:   # PAPER / "tables" / f"{n}.tex"
+            self.folder(folder, True)
+        # Folders that it copies into. They say nothing about where other names are.
+        filled = [f for word in dict.fromkeys(filter(None, below)) for f in self.folder_of(word.translate(_QUOTED))]
+        filled += self.joined(starts, below)[len(starts):] if below else []
+        for folder in filled:
+            self.folder(folder, True)
+        plain = list(map(self.plain_path, filled))
+        if any(f in d.parents for f in plain for d in [*plain, *map(self.plain_path, [*into, *within])]):
+            self.spots = None   # `cp -r out/. PAPER/` besides "PAPER/tables"
         dirs += within
         here = [d for d in self.dirs if d in into or {".", "./"}.intersection(strings)]
         named = {d: [d, *(p for p in within if d in p.parents)] for d in [*starts, *here] if d != d.parent}
         known = known and len(within) < 2 * _MAX_DIRS
+        moves, landed = _CODE_COPY_RE.search(text), set()   # folders where we know what it writes
         names = dict.fromkeys((m.group(1) or m.group(2)).translate(_QUOTED) for m in _CODE_NAME_RE.finditer(text))
+        self.bulk = self.bulk or bool(included or _CODE_LISTS_RE.search(text) or _CODE_ANY_RE.search(text))
         for name in names:
             if name[:1] == "/" and any(self.stat(d / name.lstrip("/")) for d in within):
                 name = name.lstrip("/")   # root + "/main.tex"
             paths, sure = self.locate(name, dirs)
             there = [p for p in paths if self.stat(p)]
             found.update(dict.fromkeys(there))
+            root = _CODE_ROOT_RE.match(_plain(name))
+            # f"{PAPER}/numbers.tex" and f"tab_{n}.tex" besides f"{PAPER}/tables/{n}.tex"
+            rest = "*".join(part.translate(_QUOTED) for part in _CODE_HOLE_RE.split(_plain(name)[root.end() if root else 0:]))
+            if root or "*" in rest:
+                beside += [p for p in self.locate(rest, dirs)[0] if self.stat(p)] if rest[:1] != "*" else []
             if not there and re.match(r"[/~]|[A-Za-z]:", name):
                 self.new_file(paths)
             known = known and sure and bool(there)
             if known:
-                self.in_each(name, named, found)
-        for word in dict.fromkeys(m.group().rstrip(":.!?") for m in _CODE_WORD_RE.finditer(text)):
+                hits = self.in_each(name, named, found)
+                # `copy("/x/new.tex", "tables")` writes that file into tables. But
+                # `open("main.tex")` does not explain what happens to ./tables.
+                trees = [d for d in [*self.dirs, *starts] if any(d in p.parents for p in there)]
+                landed.update(p.parent for p in hits if moves and not any(d in p.parent.parents for d in trees))
+        words = [m.group().rstrip(":.!?") for m in _CODE_WORD_RE.finditer(text)]
+        for word in dict.fromkeys([*words, *(args if asks else ())]):
             if _is_latex_path(word) and word not in names:
                 there = [p for p in self.locate(word.translate(_QUOTED), dirs)[0] if self.stat(p)]
                 found.update(dict.fromkeys(there))
                 if known and there:
                     self.in_each(word, named, found)
-        return list(found), known
+        if not known:   # save(PAPER, "numbers", text)
+            stems = [f"{s}.{e}" for s in strings for e in ("tex", "bib")]   # and "sections/intro"
+            beside += [d / n for d in dict.fromkeys(dirs) for n in stems if n.split("/")[0].lower() in self.listing(d) and self.stat(d / n)]
+        self.beside.setdefault(script, {}).update((p, None) for p in beside if p not in found)
+        if known and found:   # a script that names no LaTeX file may write any
+            folders = [*into, *(d for d in within if d not in given), *here, *filled]
+            known = self.in_folders(folders, copies, landed, found)
+        return list(found), known and not more
+
+    def in_folders(self, folders, copies, landed, found):
+        """Add to `found` the files that code may write in the folders it names
+        without naming the files: `copytree("new", "tables")`, `open("tables/" +
+        name, "w")`. False when a folder is too big to say."""
+        home = self.plain_path(_expand_user("~"))   # "~" and "a/b".split("/") name no folder to look through
+        folders = [f for f in dict.fromkeys(map(self.plain_path, folders)) if f not in (home, *home.parents)]
+        named = landed | {parent for p in found if self.stat(p) for parent in p.parents}
+        for folder in folders:
+            if folder not in named and folder not in self.dirs:
+                inside = self.latex_in(folder)
+                if folder in self.crowded or inside is None and any(
+                        folder in (d, *d.parents) or d in folder.parents for d in self.dirs):
+                    return False
+                found.update(dict.fromkeys(inside or ()))
+        for source in folders if copies else ():
+            if self.latex_in(source) is None and source in self.crowded:
+                return False
+            names = [p.relative_to(source) for p in self.latex_in(source) or ()]
+            for folder in (f for f in folders if f != source):
+                both = [folder / part / n for n in names for part in ("", source.name)]
+                found.update(dict.fromkeys(p for p in both if self.stat(p) or self.is_dir(p.parent)))
+                if len(found) > _MAX_MATCHES * 3:
+                    return False
+        return True
 
     def joined(self, folders, names):
         """`folders`, and those below them that code can put together from `names`."""
@@ -1946,23 +2482,19 @@ class _Command:
         for place in found if names else ():
             if len(found) >= 2 * _MAX_DIRS:
                 break
-            if place not in self.entries:
-                try:
-                    self.entries[place] = {n.lower() for n in os.listdir(place)}
-                except (OSError, ValueError):
-                    self.entries[place] = ()
-            for key in names.keys() if self.entries[place] else ():
+            for key in names.keys() if self.listing(place) else ():
                 folder = place / names[key]
-                if re.split(r"[/\\]", key)[0] in self.entries[place] and self.is_dir(folder) and folder not in found:
+                if re.split(r"[/\\]", key)[0] in self.listing(place) and self.is_dir(folder) and folder not in found:
                     found.append(folder)
         return found
 
     def in_each(self, name, named, found):
-        """Add to `found` the files that code may mean by `name` in the folders
-        that it names, {folder: the places in it that it puts together}."""
+        """Add to `found`, and return, the files that code may mean by `name` in the
+        folders that it names, {folder: the places in it that it puts together}."""
         text = _expand_user(_plain(name))
         path = self.plain_path(text)
         rest = text[len(os.path.splitdrive(text)[0]):].lstrip("/\\")
+        added = []
         for folder, places in named.items():
             choice = [d / n for n in dict.fromkeys((rest, path.name)) for d in places]
             hits = [p for p in choice if self.stat(p)]
@@ -1973,6 +2505,8 @@ class _Command:
                 hits = [p for p in below if p.name.lower() == path.name.lower()]
                 hits += [p for p in choice if self.is_dir(p.parent)]
             found.update(dict.fromkeys(hits))
+            added += hits
+        return added
 
     # programs that need a closer look: (self, program, args, texts, piped)
 
@@ -2034,22 +2568,76 @@ class _Command:
         elif prog in ("source", "."):
             scripts = [t for a in args[:1] for t in self.script(a)]
             if args and not scripts and _PROFILE_RE.search(_plain(args[0])):
+                if args[0].endswith(".env"):
+                    self.shell_script(args[0], True)   # it can set the paper's folder
                 return False
+            wrote = bool(args) and not scripts and self.shell_script(args[0], True)
+            if not scripts and not self.mentions:
+                return wrote
         elif ps:
             at = [i for i, a in enumerate(args) if a.lower() in ("-c", "-command")]
             scripts = [" ".join(args[at[0] + 1:])] if at else []
+            file = next((i for i, a in enumerate(args) if a.lower().endswith(".ps1") and self.on_disk(a)), None)
+            if not at and file is not None:   # `pwsh -File build.ps1 ../paper`
+                self.name(args[file + 1:])
+                wrote = self.shell_script(args[file], args=args[file + 1:])
+                if not self.mentions:
+                    return wrote
         else:
             operands, options = _operands(args, "oO")
             command = any(o == "-c" for o, _ in options)
             from_input = not operands or any(o == "-s" for o, _ in options)
             scripts = operands[:1] if command else texts if from_input else self.script(operands[0])
             given = (operands if from_input else operands[1:]) if scripts else []
+            if not scripts and not from_input and any(o == "-n" for o, _ in options) and not self.mentions:
+                return False   # it only checks the script
+            if not scripts and not from_input and self.on_disk(operands[0]):
+                self.name(operands[1:])
+                wrote = self.shell_script(operands[0], args=operands[1:])
+                if not self.mentions:
+                    return wrote
         if not scripts:
             return self.unknown("python", args, texts)
         self.name(given)
         here = prog in ("eval", "source", ".")
         wrote = any([self.nested(s, ps or here and self.ps, here) for s in scripts])
         return wrote and (self.wrote("replace", given) or wrote)
+
+    def cmd(self, prog, args, texts, piped):
+        """`cmd /c build.bat`, `cmd /c "python export.py"`"""
+        at = next((i for i, a in enumerate(args) if re.fullmatch(r"/{1,2}[ck]", a, re.IGNORECASE)), None)
+        if at is None or not args[at + 1:]:
+            return self.unknown(prog, args, texts) if self.mentions else False
+        return self.nested(_batch_as_ps(" ".join(args[at + 1:]), "."), True) or self.mentions and self.unknown(prog, args, texts)
+
+    def windows_copy(self, prog, args, texts, piped):
+        """robocopy FROM TO [FILES], xcopy FROM TO: what is in FROM goes into TO."""
+        names = [a for a in args if not re.match(r"(?://?[A-Za-z]{1,8}(?::\S*)?|-\S*)$", a) or self.exists(a)]
+        if len(names) < 2:
+            return self.unknown(prog, args, texts) if self.mentions else False
+        source, target, files = names[0], names[1], names[2:] if prog == "robocopy" else []
+        given = {a.strip("/").upper() for a in args if a not in names}
+        moved = bool(given & {"MOV", "MOVE"})
+        if moved or given & {"MIR", "PURGE"} or given & {"S", "E"} and any(_ext_kind(f) != "other" for f in files):
+            # It also deletes files, or finds them in the folders below FROM.
+            self.name(names[:2])
+            return self.mark("replace", [], False, None if any(_UNKNOWN in n for n in names) else [
+                p for n in names[not moved:2] for p in self.places(n)])
+        inside = any(map(self.is_dir, self.places(source)))
+        sources = [f"{source}/{f}" for f in files or ["*"]] if inside else [source]
+        ps, self.ps = self.ps, True
+        wrote = self.copy("copy-item", ["-Recurse", *sources, target], texts, False)
+        self.ps = ps
+        return wrote
+
+    def expand_archive(self, prog, args, texts, piped):
+        into = [b for a, b in zip(args, args[1:], strict=False) if re.fullmatch(r"-d\w*", a, re.IGNORECASE)]
+        into = into or _ps_operands(args)[1][0 if any(a[:2].lower() in ("-p", "-l") for a in args) else 1:][:1]
+        self.name(args)
+        for value in into:
+            self.lost(value)
+        return self.mark("replace", [], False, None if any(_UNKNOWN in v for v in into) else [
+            p for v in into for p in self.places(v)] or self.dirs)
 
     def trap(self, prog, args, texts, piped):
         return args[:1] not in ([], ["-"]) and self.nested(args[0])
@@ -2067,12 +2655,20 @@ class _Command:
                 other = self.finds_other(args[start:i - 1])
                 command = [other if other and _plain(a) == "{}" else _plain(a).replace("{}", _UNKNOWN) for a in args[i:end]]
                 self.nesting += 1
+                self.within = [p for r in roots or ["."] for v in self.expand(r) for p in self.places(v)]
+                self.hint = self.hint or not other and self.touches(self.within)
                 wrote |= (self.program(*self.unwrap(command)[:2]) if self.nesting < _MAX_NESTING
                           else self.mark("replace", [], False))
-                self.nesting -= 1
+                self.nesting, self.within = self.nesting - 1, None
                 i = end + 1
-            elif action == "-delete" and not self.finds_other(args[start:i - 1]):
+            elif action == "-delete" and not self.finds_other(args[start:i - 1]) and not (
+                    ("-type", "d") in zip(args[start:i - 1], args[start + 1:i - 1], strict=False)
+                    and not {"-o", "-or", "!", "-not", ","} & set(args)):
                 found = self.find_named(roots, args)
+                if not self.mentions and args[start:i - 1] in ([], ["-type", "f"]):   # `find old -delete`, like `rm -r old`
+                    inside = [] if any(_UNKNOWN in r for r in roots) else [
+                        self.latex_in(p) for r in roots or ["."] for v in self.expand(r) for p in self.places(v)]
+                    found = found or [p for some in inside for p in some or ()] * (None not in inside)
                 wrote |= self.mark("delete", found, bool(found), None if any(_UNKNOWN in r for r in roots) else [
                     p for r in roots or ["."] for v in self.expand(r) for p in self.places(v)])
             elif action in ("-fprint", "-fprint0", "-fls", "-fprintf"):
@@ -2106,6 +2702,38 @@ class _Command:
         other = [next((n for n in names if _ext_kind(n) not in ("latex", "open")), None) for names in groups]
         return re.sub(r"[^\w.]", "x", other[0]) if all(other) else None
 
+    def lists_other(self, prog, args):
+        """Whether a program lists files among which there is surely no LaTeX file:
+        `git ls-files '*.py'`, `grep -rl foo code`."""
+        plain = [_plain(a) for a in args if a[:1] != "-"]
+
+        def without_latex(roots):
+            return bool(roots) and all(_UNKNOWN not in r and self.exists(r) and not _is_latex_path(r) for r in roots) and (
+                not self.touches([p for r in roots for p in self.places(r) if self.is_dir(p)]))
+        if prog == "find":
+            other = self.finds_other(args)
+            if other and "d" not in args and ("f" in args or _ext_kind(other) == "other"):
+                return True   # but `-name tables` can be a folder with LaTeX files in it
+            roots = list(itertools.takewhile(lambda a: a[:1] not in ("-", "(", "!"), args)) or ["."]
+            return without_latex([v for r in roots for v in self.expand(r)])
+        if prog == "git":   # not `git ls-files ':!*.pdf'` and `-x '*.pdf'`, which say what is left out
+            names = plain[1:] if args[:1] == ["ls-files"] and not {"-x", "-X", "--exclude", "--exclude-from"} & set(args) and (
+                not any(n[:1] == ":" for n in plain)) else []
+        elif prog in _GREPS:
+            operands, options = _operands(args, "ABCmefgtTdD")
+            given = {o for o, _ in options}
+            if not given & {"-l", "-L", "--files", "--files-with-matches", "--files-without-match"}:
+                return False   # it prints lines: `grep -v '^#' list.txt`
+            names = [_plain(a).partition("=")[2] for a in args if a.startswith("--include=")]
+            names += ["x." + _plain(b) for a, b in zip(args, args[1:], strict=False) if a in ("-t", "--type")] if prog == "rg" and "-g" not in args else []
+            if not names and not {"-e", "-f", "-g", "--regexp", "--file", "--glob", "--iglob"} & given:
+                return without_latex(operands[0 if "--files" in given else 1:])   # after the pattern
+        elif prog in ("fd", "fdfind"):
+            names = ["x." + _plain(b) for a, b in zip(args, args[1:], strict=False) if a in ("-e", "--extension")]
+        else:
+            names = plain if prog == "ls" else []
+        return bool(names) and all(_ext_kind(n) == "other" and not any(map(self.is_dir, self.places(n))) for n in names)
+
     def find_named(self, roots, args):
         """The files of `find ROOT -name old.tex`; [] for any other test."""
         names = [_plain(b) for a, b in zip(args, args[1:]) if a == "-name"]
@@ -2126,6 +2754,8 @@ class _Command:
             or given & {"-n", "--quiet", "--silent"} or after and _SED_DROPS_RE.search(code, after.end())
             or given & {"-z", "--null-data"} and _SED_DROPS_RE.search(code))
         in_place = given & {"-i", "-I", "--in-place"}
+        if in_place:
+            self.replaces(files)
         if in_place and self.wrote("lines" if by_line else "edit", files):
             return True
         wrote = False
@@ -2169,6 +2799,7 @@ class _Command:
             return self.unknown(prog, args, texts) if _PERL_MAY_WRITE_RE.search(" ".join([code, *loads])) else \
                 self.reads(prog, operands)
         self.name(operands)
+        self.replaces(operands)
         spans = (given.keys() & {"-0", "-g"} or "$/" in code) and (_PERL_SPAN_RE.search(code) or (
             _PERL_DOT_RE.search(code) and (_RUBY_M_RE if prog == "ruby" else _PERL_S_RE).search(code)))
         keeps = "-n" in given and _PERL_KEEPS_RE.search(code)
@@ -2244,7 +2875,13 @@ class _Command:
             self.name(args)
             self.searches = self.searches or sub == "grep"
             return False
-        files = [a for a in args if not a.startswith("-")]
+        files, options = [a for a in args if not a.startswith("-")], ()
+        if sub == "clean":
+            files, options = _operands(args, "e", ("--exclude",))
+        if not (self.mentions or self.hint) and (sub not in _CHANGING_GIT or args[:1] and args[0] in _QUIET_GIT.get(sub, ()) or (
+                sub == "submodule" and not args or any(o in ("-n", "-X", "--dry-run") for o, _ in options)) or (
+                sub == "apply" and {"--check", "--stat", "--numstat", "--summary", "--cached"} & given)):
+            return False   # it leaves the files in the folder alone: `git gc`, `git stash drop`
         if sub == "clone":
             return self.make_folder("git", args, texts, False)
         if sub == "rm":
@@ -2260,6 +2897,12 @@ class _Command:
             names = args[args.index("--") + 1:] if "--" in args else files if all(map(self.exists, files)) else []
         if names and all(_ext_kind(f) == "other" and not any(map(self.is_dir, self.places(f))) for f in names):
             return False
+        # `git checkout -- code/`: folders without LaTeX files
+        # But `git checkout docs` may be a branch of that name.
+        branch = sub == "checkout" and "--" not in args and len(names) == 1 and names[0][-1:] != "/"
+        if names and not branch and all(self.exists(f) and not _is_latex_path(f) for f in names) and not self.touches(
+                [p for f in names for p in self.places(f) if self.is_dir(p)]):
+            return False
         found, known = [], True
         for value in files:
             paths, sure = self.locate(value)
@@ -2274,7 +2917,7 @@ class _Command:
     def copy(self, prog, args, texts, piped):
         """cp, mv, ln, rsync, scp, install and their PowerShell versions: the files
         that a copy into a folder writes are <folder>/<name of each source>."""
-        moved = prog in ("mv", "gmv", "move-item", "mi", "move")
+        moved = prog in ("mv", "gmv", "move-item", "mi", "move") or any(a.startswith("--remove-s") for a in args)
         remote = prog in ("rsync", "scp", "docker", "podman")   # HOST:PATH is another machine
         self.may_restore = self.may_restore or not moved
         if self.ps:
@@ -2307,30 +2950,45 @@ class _Command:
         into = [p for t in ends for p in self.places(t) if self.is_dir(p)]
         # `awk ... > /tmp/t && mv /tmp/t main.tex` moves a file, not a folder.
         deep = deep and _ext_kind(target) != "latex"
-        found, known = [], not any(deep and self.may_hold_latex(source) for source in sources)
+        trees = None
+        paths_too = any(a.startswith(("--rel", "--parents")) for a in args) or (   # `rsync -R a/b DIR` makes DIR/a/b
+            prog == "rsync" and any(re.match(r"-\w*R", a) for a in args))
+        if deep and not moved and not paths_too and not any(a.startswith("--del") for a in args):
+            trees = self.copied_trees(sources)
+        found, known = [], trees is not None or not any(deep and self.may_hold_latex(source) for source in sources)
         # `for f in a.tex b.tex; do cp $f main.tex; done` has two sources here.
         if into or target.endswith(("/", "\\")) or (len(sources) > 1 and _ext_kind(target) != "latex"):
             places = into or [p for t in ends for p in self.places(t)]
             # Or one source and a `$f` with several values: then it is a file.
-            known = known and bool(places or target.endswith("/"))
+            known = known and bool(places or target.endswith("/") and not trees)
             for name in (name for source in sources for name in (
                     [None] if remote and self.is_remote(source) and re.search(r"[*?[{][^/]*$", _plain(source))
-                    else self.copied_names(source))):
+                    else self.copied_names(source, places, deep))):
                 found += [place / name for place in places] if name else []
                 known = known and bool(name and places)
+            self.itself.update(found * (not self.reading))
+            inside = [place / name for place in places for name in trees or ()]
+            found += inside
+            self.derived.update(inside)
         else:
             found, sure = self.locate(target)
-            known = known and sure
+            known = known and sure and not trees
         if not known:
             self.lost(target)
+            self.unseen = self.unseen or deep and not moved
         self.name(sources)
         for source in sources:
             name = re.split(r"[/\\]", source)[-1]
             self.save_script([str(p / name) for p in into] or [target], self.script(source))
         places = into or [p for t in ends for p in self.places(t)]
+        # `cp a.tex DIR` puts something into DIR, but nothing into the folders in it.
+        # `ln -sfn new latest` changes all that is below `latest`.
+        self.changed |= {self.plain_path(p) if deep or prog == "ln" else self.plain_path(p) / "?" for p in places} or {None}
         if moved and places:   # a folder that is moved is gone here
             places = places + [p for s in sources for p in self.places(s) if self.is_dir(p)]
+        made, self.made_folder = self.made_folder, self.made_folder or bool(trees)   # PROJ/new need not be there
         wrote = self.mark("replace", found, known, places or None) if found or not known else False
+        self.made_folder = made
         if moved:
             self.moves.append(([p for source in sources for p in self.locate(source)[0]], found))
         if prog == "ln":   # what is written to the link later goes to the file or folder
@@ -2347,23 +3005,58 @@ class _Command:
     def docker(self, prog, args, texts, piped):
         return self.copy(prog, args[1:], texts, piped) if args[:1] == ["cp"] else self.unknown(prog, args, texts)
 
-    def copied_names(self, source):
-        """The LaTeX file names a source adds to a folder; None if unknown."""
+    def copied_names(self, source, into, deep):
+        """The LaTeX file names a source adds to the folders `into`; None if unknown."""
         if _UNKNOWN in source:
             return [None] if _ext_kind(source) != "other" else []
+        source = next((self.filled[p] for p in self.places(source) if p in self.filled), source)
         if _is_pattern(source) and not self.exists(source):
             if _ext_kind(source) == "other":
                 return []
             found, known = self.glob(source)
-            return [p.name for p in found] + ([] if known else [None])
+            more = self.may_fill(source)   # `python3 gen.py && cp out/*.tex PROJ` can copy more than out/ has now
+            if more and known and into and (not deep or _ext_kind(source) == "latex"):   # but only over such names in PROJ
+                there, known = self.glob(re.split(r"[/\\]", source)[-1], into)
+                found, known, more = found + there, known is not False, known is False
+            self.unseen = self.unseen or more
+            return [p.name for p in found] + ([] if known and not more else [None])
         name = re.split(r"[/\\:]", _plain(source))[-1]
         return [name] if _is_latex_path(name) else []
+
+    def may_fill(self, source):
+        """Whether an earlier part of the command may put files where `source` looks for them."""
+        folders = [self.plain_path(p) for p in self.places(re.split(r"[^/]*[*?[{]", source)[0] or ".")]
+        return any(c is None or c in (f, *f.parents) or f in c.parents for f in folders for c in self.changed)
+
+    def copied_trees(self, sources):
+        """The LaTeX files that copies of whole folders write, relative to the folder
+        that gets them: `cp -r new/ PROJ` can make PROJ/a.tex or PROJ/new/a.tex.
+        None when the text or the size of a folder does not say, or when an earlier
+        part of the command may have put more into it: `python3 gen.py && cp -r out PROJ`."""
+        names = []
+        for source in sources:
+            for value in self.expand(source):
+                found = [p for p in self.places(value) if self.stat(p)] if _UNKNOWN not in value and (
+                    len(self.dirs) == 1 and self.sure) else []
+                if not found:
+                    return None
+                folders = [self.plain_path(p) for p in found if self.is_dir(p)]
+                around = [] if value == source else map(self.plain_path, self.folder_of(source))   # `cp -r out/* PROJ`
+                if any(c is None or c in (f, *f.parents) or f in c.parents for f in [*folders, *around] for c in self.changed):
+                    self.unseen = True
+                    return None
+                for folder in folders:
+                    inside = self.latex_in(folder)
+                    if inside is None or folder in self.linked:   # some copies follow the links
+                        return None
+                    names += [part / p.relative_to(folder) for p in inside for part in (pathlib.Path(), pathlib.Path(folder.name))]
+        return names if len(names) <= _MAX_MATCHES else None
 
     def may_hold_latex(self, source):
         """Whether a copied folder has LaTeX files in it, or may have."""
         kind = _ext_kind(source)
         if _is_pattern(source) and not self.exists(source):
-            return kind != "other"
+            return kind not in ("other", "latex")   # `mv out/*.tex PROJ` moves files
         found = [p for p in self.places(source) if self.stat(p)] if _UNKNOWN not in source else []
         if not found:   # made by the same command, or unknown
             return kind in ("none", "open")
@@ -2377,10 +3070,15 @@ class _Command:
         """The LaTeX files below a folder, or None when it is too big to say."""
         if folder not in self.trees:
             found, seen = [], 0
-            for root, _, files in os.walk(folder):
+            for root, dirs, files in os.walk(folder):
                 seen += len(files) + 1
+                self.walked += len(files) + len(dirs)
                 found += [pathlib.Path(root) / f for f in files if _is_latex_path(f)]
-                if seen > _MAX_STATS or len(found) > _MAX_MATCHES:
+                if any(os.path.islink(os.path.join(root, d)) for d in dirs):
+                    self.linked.add(folder)
+                if seen > _MAX_STATS or len(found) > _MAX_MATCHES or self.walked > 5 * _MAX_STATS:
+                    if len(found) > _MAX_MATCHES:
+                        self.crowded.add(folder)
                     found = None
                     break
             self.trees[folder] = found
@@ -2411,6 +3109,8 @@ class _Command:
         files = named.get("path", rest[:1])
         if not files:
             return self.unknown(prog, args, texts)
+        if self.ps_loop:   # `gci sections | % { (gc $_) -replace 'a','b' | sc $_ }`
+            self.replaces(files)
         append = prog in ("add-content", "ac") or "-append" in named
         self.save_script(files, ["\n".join([*map(_plain, [*named.get("value", ()), *rest]), *texts])], append)
         # In `a.tex,b.tex 'text'` the second name is a file too, not the text.
@@ -2450,6 +3150,7 @@ class _Command:
                 if o in ("-d" if prog == "unzip" else "-C", "--directory")]
         for value in into:
             self.lost(value)
+        self.unseen = True
         # A second -C starts from the first.
         return self.mark("replace", [], False, None if len(into) > 1 or any(_UNKNOWN in v for v in into) else [
             p for v in into for p in self.places(v)] or self.dirs)
@@ -2462,6 +3163,33 @@ class _Command:
     def make_folder(self, prog, args, texts, piped):
         self.made_folder = True
         return self.reads(prog, args)
+
+    def make(self, prog, args, texts, piped):
+        """make runs the recipes of its Makefile that the targets on its command line need."""
+        operands, options = _operands(args, "CfIloW", ("--directory", "--file", "--makefile"))
+        given, saved, wrote = dict(options), self.dirs, False
+        folder = given.get("-C") or given.get("--directory")
+        self.name([folder] if folder else [])
+        self.dirs = [p for p in self.places(folder) if self.is_dir(p)] if folder else self.dirs
+        name = given.get("-f") or given.get("--file") or given.get("--makefile")
+        text = next(filter(None, map(self.on_disk, [name] if name else ["GNUmakefile", "makefile", "Makefile"])), "") if (
+            self.dirs) else ""
+        text = re.sub(r"^[-s]?include[ \t]+([^\n#]+)", lambda m: "\n".join(map(self.on_disk, m.group(1).split()[:_MAX_DIRS])),
+                      text, flags=re.MULTILINE)
+        if text and "-n" not in given and "--dry-run" not in given:
+            mentions, self.mentions = self.mentions, False
+            self.reading += 1
+            lines = _make_recipes(text, [_plain(a) for a in operands if not a.isdigit()])
+            for line in ["\n".join(lines)] if re.search(r"^\.ONESHELL", text, re.MULTILINE) else lines:
+                wrote |= self.nested(line)
+            self.reading -= 1
+            self.mentions = mentions
+        self.dirs = saved
+        if self.mentions or self.scripts:
+            blind, found = self.blind, self.unknown(prog, args, texts)
+            self.blind = blind if wrote else self.blind   # its recipes have said where they write
+            return found
+        return wrote
 
     def declare(self, prog, args, texts, piped):
         """export / local / read ...: they set variables."""
@@ -2477,7 +3205,8 @@ class _Command:
                 self.name([arg[m.end():]])
             elif prog not in ("export", "readonly", "local", "declare", "typeset") and arg.isidentifier():
                 # `read -r -d '' CODE <<'E'` reads all of the text.
-                given[arg] = [texts[-1] if prog == "read" and "-d" in args and texts else _UNKNOWN]
+                given[arg] = [texts[-1] if prog == "read" and "-d" in args and texts else
+                              _LISTED if piped and self.others and self.unnamed else _UNKNOWN]
         for name, values in given.items():
             self.set(name, values)
         return False
@@ -2506,6 +3235,7 @@ class _Command:
         **dict.fromkeys(("new-item", "ni"), new_item),
         **dict.fromkeys(("zip", "unzip", "tar", "gtar", "bsdtar"), archive),
         "apply_patch": apply_patch, "applypatch": apply_patch,
+        "make": make, "gmake": make, "cmd": cmd, "robocopy": windows_copy, "xcopy": windows_copy, "expand-archive": expand_archive,
         "find": find, "fd": fd, "fdfind": fd, "git": git, "sort": sort, "uniq": uniq, "trap": trap,
         "overleaf-sync-now": own,
     }
@@ -2543,6 +3273,215 @@ def _patch_headers(text):
         name = m.group(3).strip().strip("\"'")
         if name and "\0" not in name:
             yield ("Update File" if m.group(1) and m.group(2) == "Delete File" else m.group(2)), name
+
+
+_MAKE_VARIABLE_RE = re.compile(r"(?:export[ \t]+|override[ \t]+)?([\w.-]+)[ \t]*(?::{0,3}|\?|\+)=[ \t]*(.*)")
+_MAKE_RULE_RE = re.compile(r"([^\t#:=][^:=]*?)[ \t]*::?(?!=)((?:\$\([^()]*\)|\\#|[^;=$#]|\$(?!\([^()]*\)))*)(?:#.*|;(.*))?$")
+_MAKE_USE_RE = re.compile(r"\$(?:\(([^()$]*)\)|\{([^{}$]*)\}|([@<^*+?]))")
+
+
+def _make_function(name, rest):
+    """What `$(name rest)` of a Makefile stands for, None if only make knows."""
+    parts = [p.strip() for p in rest.split(",", 2)]
+    words = parts[-1].split()
+    if name == "patsubst" and len(parts) == 3:
+        before, percent, after = parts[0].partition("%")
+        hits = [w for w in words if len(w) >= len(before + after) and w.startswith(before) and w.endswith(after)]
+        return " ".join(parts[1].replace("%", w[len(before):len(w) - len(after)]) if w in hits and (percent or w == before) else w
+                        for w in words)
+    if name == "subst" and len(parts) == 3:
+        return parts[2].replace(parts[0], parts[1])
+    if name in ("addprefix", "addsuffix") and len(parts) == 2:
+        return " ".join(parts[0] + w if name == "addprefix" else w + parts[0] for w in words)
+    if name in ("notdir", "dir", "basename"):
+        return " ".join({"notdir": re.split("/", w)[-1], "dir": re.match("(.*/)?", w).group() or "./",
+                         "basename": re.sub(r"\.[^./]*$", "", w)}[name] for w in rest.split())
+    return {"wildcard": rest, "abspath": rest, "realpath": rest, "sort": rest, "strip": rest, "shell": f"`{rest}`"}.get(name)
+
+
+def _make_recipes(text, words):
+    """The shell commands that `make WORDS` runs, as far as the Makefile shows them.
+    An unset variable stays one of the shell's, and so does most of what only make knows."""
+    variables, rules, current = {"MAKE": "make", "RM": "rm -f", "CURDIR": "."}, [], None
+    for line in re.sub(r"\\\n[ \t]*", " ", text).split("\n")[:_MAX_STATS]:
+        if line[:1] == "\t":
+            if current:
+                current[2].append(line[1:])
+            continue
+        variable = _MAKE_VARIABLE_RE.match(line)
+        rule = None if variable or len(line) > _MAX_PATH else _MAKE_RULE_RE.match(line)
+        if variable:
+            old = variables.get(variable.group(1), "") + " " if "+=" in line else ""
+            variables[variable.group(1)] = old + variable.group(2)
+        elif rule:
+            current = [rule.group(1), rule.group(2), [rule.group(3)] if rule.group(3) else []]
+            rules.append(current)
+    variables.update(w.split("=", 1) for w in words if "=" in w)
+
+    def fill(text, target="", needs=(), stem=""):
+        def value(m):
+            name = m.group(1) or m.group(2) or m.group(3) or ""
+            if m.group(3):
+                return {"@": target, "<": " ".join(needs[:1]), "*": stem}.get(name, " ".join(needs))
+            function, _, rest = name.partition(" ")
+            change = re.fullmatch(r"([\w.-]+):([^=]*)=(.*)", name)   # $(SRC:.py=.tex)
+            if change and change.group(1) in variables:
+                old, new = (part if "%" in change.group(2) else "%" + part for part in change.groups()[1:])
+                function, rest = "patsubst", f"{old},{new},{variables[change.group(1)]}"
+            if rest:
+                made = _make_function(function, rest)
+                return "${MAKE_FUNCTION}" if made is None else made
+            return variables.get(name, "\0{%s}" % name)
+        text = text.replace("$$", "\0")
+        for _ in range(_MAX_NESTING):
+            new = _MAKE_USE_RE.sub(value, text[:_MAX_PATH])
+            if new == text:
+                break
+            text = new
+        return text.replace("\0", "$")
+
+    rules = [(fill(names).split(), fill(needs).replace("|", " ").split(), recipe) for names, needs, recipe in rules[:_MAX_STATS]]
+    todo = [w for w in words if "=" not in w] or fill(variables.get(".DEFAULT_GOAL", "")).split() or next(
+        (names[:1] for names, _, _ in rules if names and (names[0][0] != "." or "/" in names[0]) and "%" not in names[0]), [])
+    out, seen = [], set(todo)
+    for target in todo:   # grows
+        if len(todo) > _MAX_MATCHES or len(out) > _MAX_MATCHES:
+            break
+        exact = [(needs, recipe, "") for names, needs, recipe in rules if target in names]
+        if not any(recipe for _, recipe, _ in exact):
+            for names, needs, recipe in rules:
+                for before, _, after in (n.partition("%") for n in names if "%" in n):
+                    if len(target) > len(before + after) and target.startswith(before) and target.endswith(after):
+                        exact.append((needs, recipe, target[len(before):len(target) - len(after)]))
+        for needs, recipe, stem in exact:
+            needs = [n.replace("%", stem) if stem else n for n in needs]
+            if any("$" in n for n in needs):   # only make knows them
+                needs += [n for names, _, recipe in rules if recipe for n in names if "%" not in n]
+            todo += [n for n in dict.fromkeys(needs) if n not in seen]
+            seen.update(needs)
+            out += [fill(line, target, needs, stem).lstrip(" \t@+-") for line in recipe]
+    return out
+
+
+def _notebook_code(data):
+    """The code in a Jupyter notebook."""
+    cells = json.loads(data).get("cells", ())
+    return "\n".join("".join(c["source"]) for c in cells if c.get("cell_type") == "code") if isinstance(cells, list) else ""
+
+
+def _batch_as_ps(text, folder):
+    """The commands of a .bat file as PowerShell would write them, as far as it can."""
+    text = re.sub(r"%~dp0[\\/]?", lambda m: f"{folder}/", text.replace("\r", ""), flags=re.IGNORECASE)
+    text = re.sub(r"%([1-9])", r"${\1}", re.sub(r"%(\w+)%", r"${\1}", text))
+    lines = []
+    for line in text.split("\n"):
+        line = re.sub(r"^[ \t]*@?[ \t]*(?:call[ \t]+)?", "", line, flags=re.IGNORECASE)
+        value = re.match(r"set[ \t]+\"?(\w+)=([^\"]*)\"?[ \t]*$", line, re.IGNORECASE)
+        if not re.match(r"rem\b|:", line, re.IGNORECASE):
+            lines.append(f'${value.group(1)} = "{value.group(2)}"' if value else re.sub(r"(?<=[ \t])&(?=[ \t])", ";", line))
+    return "\n".join(lines)
+
+
+@functools.lru_cache(maxsize=64)
+def _found(pattern, text):
+    return bool(pattern.search(text))
+
+
+def _may_change_folders(text):
+    """Whether code copies whole folders, or writes to what it finds in them."""
+    return _found(_CODE_COPIES_RE, text) or _found(_CODE_LISTS_RE, text) and _found(_CODE_WRITES_RE, text)
+
+
+def _source_names(code):
+    """[(file, module)] that code may import or read, as names relative to a folder that it knows."""
+    names, parts = [], [m.group(1) for m in itertools.islice(_CODE_PART_RE.finditer(code), 50)]
+    joins = _CODE_JOINS_RE.search(code)
+    for m in itertools.islice(_CODE_IMPORT_RE.finditer(code), 200):
+        package = (m.group(1) or "").strip(".").replace(".", "/")
+        some = [n.split()[0] for n in (m.group(2) or "").strip("(").split(",") if n.strip()]
+        modules = [package, *(f"{package}/{n}".strip("/") for n in some)]
+        modules += [n.split()[0].replace(".", "/") for n in (m.group(3) or m.group(4) or "").split(",") if n.strip()]
+        names += [(f"{n}{end}", n.split("/")[0]) for n in modules if n for end in (".py", "/__init__.py")]
+    for m in itertools.islice(_CODE_SOURCES_RE.finditer(code), 200):
+        if m.group(3):   # require("./paths")
+            names += [(m.group(3) + end, "") for end in ("", ".js", ".ts", ".mjs", ".cjs", "/index.js")]
+            continue
+        words = [m.group(1), *re.split(r"[\s;&|]+", m.group(1))] if m.group(1) else [m.group(2), m.group(2) + ".do"]
+        for word in dict.fromkeys(w for w in words if m.group(2) or _SOURCE_RE.fullmatch(w) or " " in w and w is words[0]):
+            names.append((word, ""))
+            if _CODE_HOLE_RE.search(word):   # `do "$code/tables.do"`, f"{name}.py"
+                tails = [word.split("/", i)[-1] for i in range(1, 1 + min(word.count("/"), _MAX_DIRS))]
+                names += [(tail, "") for tail in tails]
+                names += [(_CODE_HOLE_RE.sub(lambda _, part=part: part, w), "") for w in dict.fromkeys((word, (tails or [word])[-1]))
+                          if _CODE_HOLE_RE.search(w) for part in parts]
+            word = word.split("/")[-1]
+            if joins or "$" in m.group():   # here("code", "paths.R")
+                names += [(f"{part}/{word}", "") for part in [*parts, "code", "do", "src", "scripts", "R"]]
+    names += [(file, "") for call, file in _CODE_READS.items() if call in code]
+    return dict.fromkeys(names)
+
+
+def _in_words(text, m):
+    """Whether a match is a word of a comment or of a sentence: `# open the file`."""
+    line = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+    return "#" in line or bool(re.search(r"\w[ \t]+$", line) and re.match(r"[ \t]+\w", text[m.end():m.end() + _MAX_WORDS]))
+
+
+def _opens_to_write(text):
+    """Whether Python code opens a file in a way that is not surely for reading."""
+    calls = list(itertools.islice(_CODE_OPEN_RE.finditer(text), 201))
+    for m in calls:
+        start, depth, args = m.end(), bool(m.group(2)) + 0, []   # `how = open` tells nothing
+        if not depth and _in_words(text, m):
+            continue
+        for token in _CODE_TOKEN_RE.finditer(text, m.end(), m.end() + _MAX_PATH):
+            depth += bool(token.group(2)) - bool(token.group(3))
+            if not depth or depth == 1 and token.group(4):
+                args.append(text[start:token.start()])
+                start = token.end()
+            if not depth:
+                break
+        # `open(name, how)`, but `Path(name).open(how)`
+        if depth or not m.group(2) or len(calls) > 200 or args[0].lstrip()[:1] == "*" or not all(
+                map(_CODE_READING_RE.fullmatch, args if m.group(1) else args[1:])):
+            return True
+    return False
+
+
+def _climbs(text):
+    """Whether code goes from a folder to the one above, but not from its own: `TABLES.parent / "sections"`."""
+    own = set()
+    for m in itertools.islice(re.finditer(r"^[ \t]*(\w+)[ \t]*=([^\n]{0,400})", text, re.MULTILINE), 2000):
+        if "__file__" in m.group(2) or own.intersection(re.findall(r"\w+", m.group(2))):
+            own.add(m.group(1))
+    return any((m.group(1) or m.group(2)) not in own for m in itertools.islice(re.finditer(
+        r"(?<![\w.)])(\w+)\.parent\b(?!\.mkdir)|\bjoin\([ \t]*(\w+),[ \t]*[\"']\.\.[/\"']", text), 200))
+
+
+def _moves_files(text):
+    """Whether Python code calls replace() with one argument: Path.replace(), not str.replace()."""
+    for m in itertools.islice(re.finditer(r"\.replace\((?!\s{0,99}[rRbBfF]{0,2}(?:\"\"\"|\'\'\'))", text), 200):
+        depth = 1
+        for token in _CODE_TOKEN_RE.finditer(text, m.end(), m.end() + 1000):
+            depth += bool(token.group(2)) - bool(token.group(3))
+            if not depth:
+                return True
+            if depth == 1 and token.group(4):
+                break
+        else:
+            return True   # too long to say
+    return False
+
+
+def _only_looks(text, python, local):
+    """Whether Python code surely changes no file: `print(len(open("main.tex").read()))`.
+    `python`: whether its file name says that it is Python; `local`: modules whose text is in it, too."""
+    modules = set()
+    for m in _CODE_IMPORT_RE.finditer(text):
+        names = [m.group(1)] if (m.group(1) or "").strip(".") else (m.group(2) or m.group(3) or m.group(4) or "").strip("(").split(",")
+        modules |= {n.split()[0].lstrip(".").split(".")[0] for n in names if n.strip()}
+    return bool(python or modules) and modules <= _READING_MODULES | local and not (
+        _CODE_CHANGES_RE.search(text) or _opens_to_write(text) or _moves_files(text))
 
 
 def _command_text(tool_input):
@@ -2587,15 +3526,15 @@ def _may_be_either(cmd):
     return bool(_EITHER_SHELL_RE.search(_QUOTED_TEXT_RE.sub('"', cmd))) and not _has_heredoc(cmd)
 
 
-def _parse(tool, cmd, cwd, windows=_WINDOWS):
+def _parse(tool, cmd, cwd, windows=_WINDOWS, named=True):
     if tool == "apply_patch" or cmd.lstrip().startswith("*** Begin Patch"):
         command = _Command(cwd)
         command.patch(cmd)
         return command
     ps = _runs_powershell(tool, cmd, windows)
-    command = _Command(cwd, ps, windows).run(cmd)
+    command = _Command(cwd, ps, windows, named).run(cmd)
     if windows and not ps and _may_be_either(cmd):
-        command.merge(_Command(cwd, True, windows).run(cmd))
+        command.merge(_Command(cwd, True, windows, named).run(cmd))
     return command
 
 
@@ -2636,31 +3575,38 @@ def _unparsed_plan(cmd, cwd):
 
 def _shell_plan(tool, cmd, cwd):
     named = bool(_LATEX_MENTION_RE.search(cmd))
-    if not named and not _SEARCH_RE.search(cmd):
+    if not named and not _SEARCH_RE.search(cmd) and not _RUNS_RE.search(cmd):
         return _NOT_OURS
     try:
-        command = _parse(tool, cmd, cwd)
+        command = _parse(tool, cmd, cwd, named=named)
     except Exception:   # a bug here must not let a write pass unguarded
         return _unparsed_plan(cmd, cwd) if named else _NOT_OURS
-    if not named and not command.searches:
+    if not named and not command.searches and not command.writes:
         return _NOT_OURS
     if command.ours and not (command.writes or command.searches or command.paths):
         return _NOT_OURS
-    # A command that names no LaTeX file can only be a search or a compile.
-    kind = "write" if command.writes and named else "read"
+    kind = "write" if command.writes else "read"
     written, here = [*command.kept, *command.deleted], True
     if command.whole and not command.anywhere:
         areas, there = {_real_path(a) for a in command.areas}, _real_path(cwd)
         written += [p for p in command.paths if areas.intersection(_real_path(p).parents)]
-        here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents for a in areas)
+        # A new folder: the one it is made in is not in `folders` when the command runs there.
+        here = bool(areas.intersection((there, *there.parents))) or any(there in a.parents and not command.is_dir(a) for a in areas)
     folders = tuple((p, may_write or command.anywhere) for p, may_write in command.folders.items())
+    filled = {command.plain_path(a if command.is_dir(a) else a.parent) for a in command.areas}
+    command.unseen = command.unseen or command.builds and command.whole and bool(command.direct)
     shown = command.shown.items()
     return HookPlan(kind, list(command.paths), cwd, folders=folders,
                     whole=kind == "write" and command.whole, shown=tuple(p for p, all_of_it in shown if all_of_it),
                     in_place=kind == "write" and command.edits_only,
                     written=tuple(dict.fromkeys(written)),
                     glimpsed=tuple(p for p, all_of_it in shown if not all_of_it), by_line=command.by_line,
-                    anywhere=command.anywhere or not command.whole, here=here)
+                    anywhere=command.anywhere or not command.whole, here=here,
+                    unseen=command.unseen, derived=tuple(p for p in command.paths if p in command.derived - command.itself),
+                    into=() if command.blind or command.bulk or command.edits_only or not command.unseen else
+                    (*((p, True) for p in filled), *((p, not command.anywhere) for p, may_write in command.folders.items()
+                                                     if may_write and p not in filled)),
+                    direct=() if command.bulk or command.roams or command.builds else tuple(command.direct))
 
 
 def _hook_plan(data):
@@ -2691,7 +3637,8 @@ def _pure_delete_targets(data, folder=None):
     if tool != "apply_patch" and tool not in _SHELL_TOOLS:
         return set()
     try:
-        command = _parse(tool, _command_text(tool_input), cwd)
+        text = _command_text(tool_input)
+        command = _parse(tool, text, cwd, named=bool(_LATEX_MENTION_RE.search(text)))
     except Exception:   # see _shell_plan
         return set()
     if command.may_restore:

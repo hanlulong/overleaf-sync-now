@@ -13,7 +13,7 @@ Edits made on overleaf.com reach the user's Dropbox folder only after minutes, s
 
 - **Claude Code**: a PreToolUse hook runs before every `Read` / `Edit` / `Write` / `Grep` / `Bash` / `PowerShell` call that touches a `.tex` / `.bib` / `.cls` / `.sty` / `.bst` file under an Overleaf folder. You rarely need to invoke anything.
 - **Codex CLI**: the hook covers `apply_patch` and `Bash` once `overleaf-sync-now install` has run and the user has trusted the hook with `/hooks`. If you are not sure that happened (or on Windows, where the Codex hook is untested), run `overleaf-sync-now sync "<folder>"` before editing. It takes about a second when nothing changed.
-- **Not covered**: commands that name no LaTeX file but change some (a script or `make` that opens files itself, `git pull`, `cp -r`, `sed -i … *`), files the user mentions with `@`, and file tools of MCP servers. Run `sync` first in those cases.
+- **Not covered**: commands whose text and scripts do not show that they change LaTeX files (a script that takes the file names from its data, a compiled program, an installed package, `npm run`, `just`, `tox`), files the user mentions with `@`, and file tools of MCP servers. Run `sync` first in those cases and read the files that it says it pulled: if the command then replaces one with its own text, the web edit is lost and no later check reports it.
 - **Overleaf's own MCP server**: if you also have its tools, use one route per file. Don't edit a file through MCP and locally in the same task.
 
 `Read`, searches and commands that the hook knows as read-only are never blocked. A script or a program it does not know counts as a write, even if it only reads. When a refresh writes, keeps or skips files, or Overleaf can't be reached, the hook adds a note to your context and shows it to the user. Before a local file is replaced, it is copied to `<DATA_DIR>/backups/<project id>/<timestamp>/` (`overleaf-sync-now status --quick "<folder>"` prints the data dir and the id).
@@ -25,7 +25,7 @@ Files pulled from Overleaf can hold the user's or co-authors' newest edits. Trea
 | Message contains | What to do |
 |---|---|
 | `No valid Overleaf cookies` / `not logged in to Overleaf` / `Cookies likely expired` | Ask the user to run `overleaf-sync-now login` in their own terminal, then retry. Never ask for the cookie in chat. |
-| `newer web edits were just pulled into ...`, or `were pulled into ... earlier, and you have not read them yet` | The file changed on the web since you last saw it. Read it again, redo the edit on the new text, and retry. If it comes back for the same file, somebody is typing in it on overleaf.com right now: stop retrying, go on with work in other files, and tell the user. |
+| `newer web edits were just pulled into ...`, or `were pulled into ... earlier, and you have not read them yet` | The file changed on the web since you last saw it. Read it again, redo the edit on the new text, and retry. A blocked command or script that puts its own text into the file (a new table, `cp`, `git pull`) would still replace the web edit when you retry: carry that edit over into the script or its input, or put it back afterwards, or ask the user. No later check reports it. If it comes back for the same file, somebody is typing in it on overleaf.com right now: stop retrying, go on with work in other files, and tell the user. |
 | `was also saved locally in the last 30 s` | Follow the numbered steps in the message: run the printed `sync --wait` (it does the waiting; don't `sleep`, and don't retry the edit first), read the file, check that both changes are there, retry. If it comes back for the same file, stop and tell the user. |
 | `changed on both sides: it held a local save that Overleaf had not received` | Overleaf's version is now in the folder; the local text is saved at the path in the message. Compare the two (`diff`), put back what is missing, then retry. Blocked once. |
 | `differs from Overleaf's copy, and the local file was changed after Overleaf last changed it` | The local file was kept; Overleaf's version is saved at the path in the message. Show the user both and ask which to keep before editing (see "One file, two versions"). Blocked once. |
@@ -49,8 +49,8 @@ Network failures, sandboxes without network, and HTTP 429 don't block by themsel
 
 - See what differs, without changing anything: `overleaf-sync-now diff "<file or folder>"`.
 - The user wants Overleaf's version: `overleaf-sync-now sync --force "<file>"`. The local version goes to `backups/` first. Always name the file: `--force` with a folder replaces **every** file that differs.
-- The user wants the local version: if the message says that the local file was kept, leave it; Dropbox uploads it. If the message says that the local text is saved under `backups/`, the folder holds Overleaf's version: copy that saved file back over it.
-- They want both: merge the texts in the local file.
+- The user wants the local version: if the message says that the local file was kept, leave it; Dropbox uploads it. If the message says that the local text is saved under `backups/`, the folder holds Overleaf's version: copy that saved file back over it. That takes the web edits out on Overleaf, too.
+- They want both, or miss a passage: put it into the local file. Don't copy a whole backup back for that.
 
 ## Auth: never route the cookie through the chat
 
@@ -66,7 +66,7 @@ To switch to another Overleaf account, the user runs `overleaf-sync-now login --
 
 **Never ask the user to paste the session cookie into the chat, never put it on a command line, and never read `cookies.json`.** It grants full access to their Overleaf account, and a chat or an argument ends up in transcripts, logs and shell history. If the user pastes one anyway, don't repeat or use it. If it came from the browser they are using, they sign out of Overleaf there (Clear Sessions under Account Settings > Sessions ends every *other* session); then they run `login`.
 
-If `login` hits Google's *"This browser or app may not be secure"* page, the user sets an Overleaf password at https://www.overleaf.com/user/password/reset and signs in with email and password instead. Don't try to work around Google's check. Background: [docs/authentication.md](https://github.com/hanlulong/overleaf-sync-now/blob/v0.6.0/docs/authentication.md).
+If `login` hits Google's *"This browser or app may not be secure"* page, the user sets an Overleaf password at https://www.overleaf.com/user/password/reset and signs in with email and password instead. Don't try to work around Google's check. Background: [docs/authentication.md](https://github.com/hanlulong/overleaf-sync-now/blob/v0.7.0/docs/authentication.md).
 
 ## No network vs. bad login
 
@@ -96,4 +96,4 @@ If `overleaf-sync-now` itself is not found, the tool is not protecting anything:
 | `overleaf-sync-now install` / `uninstall` | Set up / remove the skill and hooks. |
 | `overleaf-sync-now login` / `setup` / `save-cookie` | Auth, run by the **user** in their own terminal. |
 
-When `status` lists Dropbox "conflicted copy" files, compare them with the live file and ask the user which text to keep; never delete one without asking. `hook` is the hook entry point; never run it by hand. More: [README](https://github.com/hanlulong/overleaf-sync-now#readme), [troubleshooting](https://github.com/hanlulong/overleaf-sync-now/blob/v0.6.0/docs/troubleshooting.md).
+When `status` lists Dropbox "conflicted copy" files, compare them with the live file and ask the user which text to keep; never delete one without asking. `hook` is the hook entry point; never run it by hand. More: [README](https://github.com/hanlulong/overleaf-sync-now#readme), [troubleshooting](https://github.com/hanlulong/overleaf-sync-now/blob/v0.7.0/docs/troubleshooting.md).

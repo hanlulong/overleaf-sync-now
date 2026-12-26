@@ -4,7 +4,7 @@
 # `--version` reads it, so the three can never drift. Bump here on release;
 # CONTRIBUTING.md lists the other places that need a manual bump (a test pins
 # them to this one).
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from .cli import main
 

@@ -216,6 +216,18 @@ class AccessTests(_Env):
                     self.assertIs(type(cm.exception), kind)
                     self.assertFalse(check.call_args.kwargs["use_cache"])
 
+    def test_the_longer_history_asks_for_more_entries(self):
+        self.serve(FakeResponse(200, '{"updates": [{"toV": 3}]}'))
+        self.assertEqual(cli.fetch_longer_history(PID), {"updates": [{"toV": 3}]})
+        self.assertEqual(cli.get_session().urls, [f"{cli.BASE}/project/{PID}/updates?min_count=200"])
+
+    def test_a_second_look_never_stops_a_refresh(self):
+        for reply in (FakeResponse(401), FakeResponse(429), FakeResponse(500), FakeResponse(200, "[]"),
+                      FakeResponse(200, "{}"), FakeResponse(200, '{"updates": 1}'), FakeResponse(200, LOGIN_PAGE)):
+            with self.subTest(status=reply.status_code):
+                self.serve(reply)
+                self.assertIsNone(cli._second_look(cli.fetch_updates, PID))
+
     def test_an_answer_proves_the_login(self):
         self.serve(FakeResponse(200, '{"updates": []}'))
         self.assertFalse(cli._cookies_recently_validated(FakeSession.login_cookies))

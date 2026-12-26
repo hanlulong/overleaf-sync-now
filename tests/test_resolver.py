@@ -494,8 +494,8 @@ class ConcurrencyTests(unittest.TestCase):
         def worker(i):
             try:
                 # Simulate the read-modify-write pattern of mark_synced.
-                with open(target) as f:
-                    state = json.load(f)
+                # On Windows a bare open() can fail while another thread replaces the file.
+                state = json.loads(cli._read_bytes(target))
                 state[f"key{i}"] = i
                 cli._atomic_write_text(target, json.dumps(state))
             except Exception as e:

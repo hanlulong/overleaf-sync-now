@@ -28,9 +28,9 @@ overleaf-sync-now diff main.tex           # what differs; changes nothing
 overleaf-sync-now sync --force main.tex   # take Overleaf's version of this file (the local one is backed up)
 ```
 
-To keep the local version, look where it is. If the message says that the local file was kept, leave it: Dropbox uploads it. If the message says that the local text is saved under `backups/`, the folder already holds Overleaf's version; copy the backup back over it. `sync --force` with a folder takes Overleaf's version of **every** file that differs.
+To keep the local version, look where it is. If the message says that the local file was kept, leave it: Dropbox uploads it. If the message says that the local text is saved under `backups/`, the folder already holds Overleaf's version; copy the backup back over it, which also takes the web edits out on Overleaf. `sync --force` with the project folder takes Overleaf's version of **every** file that differs.
 
-To restore a backup, copy the file back into the project folder; Dropbox uploads it to Overleaf as usual. Overleaf's own History panel has earlier versions, too, but if the project's owner is on the free plan, it shows only the last 24 hours and labeled versions.
+To get text back from a backup, copy the passages you miss into the file in the project folder; Dropbox uploads it to Overleaf as usual. A whole backup copied back also undoes the web edits that the pull had brought. Overleaf's own History panel has earlier versions, too, but if the project's owner is on the free plan, it shows only the last 24 hours and labeled versions.
 
 ## Rate limiting
 
@@ -46,7 +46,7 @@ Install the release you want by tag, then re-run `install` so the skill copies a
 
 ```bash
 uv tool install --reinstall --force --refresh \
-  --from git+https://github.com/hanlulong/overleaf-sync-now@v0.6.0 overleaf-sync-now
+  --from git+https://github.com/hanlulong/overleaf-sync-now@v0.7.0 overleaf-sync-now
 overleaf-sync-now install
 ```
 

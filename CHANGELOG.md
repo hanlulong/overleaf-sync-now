@@ -2,6 +2,85 @@
 
 All notable changes to `overleaf-sync-now`. Versions follow [SemVer](https://semver.org/).
 
+## 0.7.0 — 2026-12-25
+
+Commands that name no LaTeX file, such as `python3 export.py`, `make` or
+`git pull`, are checked, too. Such a command can now be stopped until the agent
+has read a co-author's new text.
+
+**After upgrading, re-run `overleaf-sync-now install`** (`status` shows
+`Install: NEEDS ATTENTION` until you do): the skill has new instructions. The
+hooks themselves are the same as in 0.6.0.
+
+### Fixed: text could be lost
+
+- **Commands that name no LaTeX file were not checked at all.** `python3 export.py`,
+  `bash build.sh`, `make`, `git pull`, `cp -r out/ tables/`, `tar x` or
+  `sed -i s/a/b/ *` could overwrite a co-author's fresh edit. The hook now reads the
+  scripts that a command runs (Python, R, Stata, MATLAB, shell, PowerShell, batch
+  files, notebooks and others, with the files next to them that they import, the
+  Makefile and the Snakefile), and it recognises commands that change files in a
+  folder or git repository with LaTeX files in it, also when a project that you linked
+  by hand is one of its folders. It pulls first and blocks the command while there is
+  a pulled file, which it would replace, that the agent has not read. A script that
+  compiles the document gets the newest text, too. File names that a script takes from
+  its data stay invisible. For MATLAB, only the file named in the command is read, not
+  the functions it calls from other files.
+- **Files that the same command had just made were not expected in a copy.** After
+  `python3 gen.py && cp out/*.tex tables/`, only the files that `out/` had before were
+  checked. Now all `.tex` files in `tables/` are.
+- **A script that copies a folder into the project was not recognised** when its code
+  is in the command itself and also named a `.tex` file, for example
+  `shutil.copytree(new, "tables")` followed by an edit of `main.tex`. Only `main.tex`
+  was guarded, so a co-author's fresh edit in `tables/` could be overwritten without a
+  warning. The LaTeX files in a folder that a script names are guarded now, unless the
+  script shows which file it writes there. The same goes for file names that it takes
+  from data (`open("tables/" + name, "w")`), for `cp -R` and `rsync` started from a
+  script, for scripts that rewrite the files a document includes with `\input`, for
+  JavaScript names such as `` `sections/${n}.tex` ``, and for a file name given as an
+  argument when the script itself adds the folder.
+- **Some web edits were lost without a report.** Overleaf replaces a file with what
+  Dropbox uploads, so a web edit made while the agent works can still be lost; the
+  tool reports that at a later check ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)).
+  In three cases it said nothing, and now it does:
+  - The agent's save reached Overleaf while the tool was downloading the project.
+  - A pull replaced text that had just been saved here, and Dropbox uploaded that text
+    afterwards. The tool took it for a save from another computer and pulled it back.
+    With several quick saves, it knows those that the hook saw, not quick saves in your
+    editor.
+  - More than about 25 newer entries were in the history by the time of the next check.
+    It now looks through about 200 and compares the newest five web edits that a save
+    followed; an older loss is still not reported.
+
+  This costs one or two more short requests after some pulls.
+
+### Changed
+
+- **More commands can be blocked.** A script, `make`, `git pull` or `cp -r` that may
+  change LaTeX files in an Overleaf folder is now treated like an edit. After a
+  co-author's edit it is blocked until the agent has read the pulled files. It is also
+  blocked while you are not logged in to Overleaf, or while it is not clear which
+  project the folder is. This can stop a harmless script that only mentions a LaTeX
+  file or a folder with some. A Python script is let through when nothing in it looks
+  like a write and it imports only common modules of Python itself (`re`, `json`,
+  `csv`, `time`, …; not numpy or pandas).
+- When a file was deleted or renamed on Overleaf and the old copy is still here, a
+  command that does not say which LaTeX files it changes (`git pull`, a script that
+  builds the names) is blocked until that copy is gone.
+- The message that blocks a command says that the command can still replace the web
+  edit when it runs again: the agent has to carry the edit over.
+- `sync --force` started in a subfolder of a project changes nothing and says so. It
+  replaced the files of the whole project. Naming the subfolder was refused already.
+
+### Docs
+
+- The README said to restore a backup by copying the file back. That also undoes
+  the web edits that the pull had brought, on Overleaf too. It now says to copy the
+  passages that are missing.
+- Named as a limitation: what a command that the hook cannot see overwrites right
+  after a `sync` is not reported.
+- The README is easier to read: the login, the limitations, removing the tool.
+
 ## 0.6.0 — 2026-12-25
 
 A release about not losing text, on either side. A review found several ways

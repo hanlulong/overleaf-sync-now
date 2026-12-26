@@ -1746,6 +1746,555 @@ class OverwrittenWebEditTests(SimTest):
         self.assertIn("The web version is in the project's History", text)
         self.assertIn("WEB", self.read("b.tex"))
 
+    WEB = "First sentence. Second sentence. A web sentence.\n"
+    MINE = "First sentence. Second sentence. An agent sentence!\n"
+
+    def upload_during_the_download(self, before):
+        """The save of main.tex reaches Overleaf just `before` it makes the zip,
+        or just after that. In both cases after it sent the history."""
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.save("main.tex", self.MINE)
+        self.later(10)
+
+        def download(pid):
+            if before:
+                self.dropbox("main.tex")
+            data = self.ol.zip()
+            self.dropbox("main.tex")
+            return data
+        self.patch("download_zip", download)
+
+    def later_checks(self, *files):
+        """What the next calls are told, some minutes apart."""
+        said = ""
+        for rel in files * 2:
+            self.later(120)
+            said += self.hook("Read", rel)[1]
+        return said
+
+    def test_a_save_that_arrives_between_the_history_and_the_download(self):
+        self.upload_during_the_download(before=True)
+        said = self.hook("Edit", "main.tex")[1]
+        self.assertEqual(self.ol.downloads, 2)      # the first sync, and this one
+        self.assertEqual((said + self.later_checks("main.tex")).count('"A web sentence."'), 1)
+        self.assertEqual(self.aside("conflicts"), [self.WEB])
+
+    def test_a_save_that_arrives_right_after_the_download(self):
+        # b.tex is equal, so the history is read once more, and lists that save.
+        # The download was made before it and says nothing about it.
+        self.ol.web_append("b.tex", "WEB")
+        self.append("b.tex", "WEB")
+        self.later(400)     # an entry of its own in the history
+        self.upload_during_the_download(before=False)
+        code, said = self.hook("Edit", "main.tex")
+        self.assertEqual((code, self.ol.downloads), (2, 2))
+        self.assertNotIn("undone", said)
+        said = self.later_checks("main.tex")
+        self.assertEqual(said.count('"A web sentence."'), 1)
+
+    def test_no_answer_to_the_second_question(self):
+        self.upload_during_the_download(before=True)
+        answers = [self.ol.updates()]
+
+        def updates(pid):
+            if not answers:
+                raise cli.RateLimited(60)
+            return answers.pop()
+        self.patch("fetch_updates", updates)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.assertEqual((answers, self.version()), ([], self.ol.version - 1))
+
+    def replaced_by_a_pull(self):
+        """The agent's save is still on its way when a pull replaces it here."""
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.save("main.tex", self.MINE)
+        self.later(40)
+        self.assertIn("changed on both sides", self.hook("Read", "main.tex")[1])
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(5)
+
+    def test_a_replaced_save_that_arrives_late_is_not_pulled(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)       # only now
+        self.later(40)
+        self.assertEqual(self.hook("Read", "b.tex"), (0, ""))
+        self.assertEqual((self.version(), self.read("main.tex")), (self.ol.version, self.WEB))
+        self.dropbox("main.tex")                    # the pulled copy
+        self.assertEqual(self.later_checks("main.tex", "b.tex"), "")
+        self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (self.WEB, self.WEB))
+
+    def test_a_replaced_save_that_arrives_late_and_is_edited_on_the_web(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+        self.assertIn("goes on", self.read("main.tex"))
+
+    def late_when_left_alone(self, before):
+        """Somebody types in main.tex while the agent reads another file: before
+        the pull that replaces the agent's save, or after that save has arrived."""
+        self.later(1)
+        self.save("main.tex", self.MINE)
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.later(35)
+        said = self.hook("Read", "b.tex")[1] if before else ""
+        self.assertEqual(self.read("main.tex"), self.MINE)
+        self.later(35)
+        said += self.hook("Read", "main.tex")[1]
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(5)
+        self.ol.upload("main.tex", self.MINE)
+        self.later(20)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(15)
+        said += "" if before else self.hook("Read", "b.tex")[1]
+        self.later(35)
+        said += self.hook("Read", "main.tex")[1]
+        self.assertIn("goes on", self.read("main.tex"))
+        self.assertIn('"A web sentence."', said + self.later_checks("main.tex", "b.tex"))
+
+    def test_a_late_save_of_a_file_that_was_left_alone_before_the_pull(self):
+        self.late_when_left_alone(before=True)
+
+    def test_a_late_save_of_a_file_that_was_left_alone_after_it(self):
+        self.late_when_left_alone(before=False)
+
+    def test_a_replaced_save_that_arrives_late_next_to_a_figure(self):
+        self.ol.web("fig.pdf", "%PDF 1")
+        self.later(400)
+        self.sync()
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.later(1)
+        self.save("fig.pdf", "%PDF made here")
+        self.ol.web("fig.pdf", "%PDF from the web")
+        self.later(40)
+        self.sync()
+        self.save("main.tex", self.MINE)
+        self.ol.web("main.tex", self.WEB)
+        self.later(40)
+        self.sync()
+        self.assertEqual((self.read("main.tex"), self.read("fig.pdf")), (self.WEB, "%PDF from the web"))
+        self.later(5)
+        self.save("fig.pdf", "%PDF made here again")
+        self.dropbox("fig.pdf")
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        # Overleaf's history has no text of a figure.
+        self.patch("fetch_doc_versions",
+                   lambda pid, rel, *a: None if rel == "fig.pdf" else self.ol.doc_versions(rel, *a))
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.read("main.tex"), self.WEB)
+
+    def test_a_late_save_and_a_history_that_does_not_answer_in_time(self):
+        """What is known to have changed blocks a write, also if the hook stops during the question."""
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        known = []
+
+        def versions(pid, *a):
+            guarded = cli._RUNNING.get("guarded") or []
+            known.append([list(e["report"].get("pending") or ()) for e in guarded])
+            return self.ol.doc_versions(*a)
+        self.patch("fetch_doc_versions", versions)
+        self.hook("Edit", "main.tex")
+        self.assertEqual(known[0], [["main.tex"]])
+
+    def test_a_replaced_save_that_arrives_late_is_edited_on_the_web_after_the_next_check(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        self.assertEqual(self.hook("Read", "main.tex"), (0, ""))    # the copy here still has the sentence
+        self.later(400)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        said = self.hook("Read", "main.tex")[1]
+        self.assertIn("goes on", self.read("main.tex"))
+        self.assertNotIn("A web sentence.", self.read("main.tex"))  # and this pull replaced that copy
+        self.assertEqual((said + self.later_checks("main.tex")).count('"A web sentence."'), 1)
+
+    def test_it_is_no_loss_after_the_copy_here_has_arrived(self):
+        self.replaced_by_a_pull()
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        self.assertEqual(self.hook("Read", "main.tex"), (0, ""))
+        self.dropbox("main.tex")
+        self.later(40)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)       # compare the two first
+        self.later(6)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.save("main.tex", "First sentence. Second sentence.\n")
+        self.later(5)
+        self.dropbox("main.tex")
+        self.later(400)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        said = self.hook("Read", "main.tex")[1]
+        self.assertIn("goes on", self.read("main.tex"))
+        self.assertNotIn("undone", said + self.later_checks("main.tex"))
+
+    def test_a_replaced_save_that_was_put_back_on_purpose(self):
+        self.replaced_by_a_pull()
+        self.save("main.tex", self.MINE)
+        self.later(8)
+        self.dropbox("main.tex")
+        self.assertEqual(self.later_checks("main.tex"), "")
+        self.assertEqual(self.read("main.tex"), self.MINE)
+
+    def quick_saves(self, *call, **kw):
+        """Two saves of the agent, `call` is the one before the second; both are
+        still on their way when a pull replaces the second here."""
+        first = "First sentence. Second sentence. An agent sentence\n"
+        self.later(1)
+        self.save("main.tex", first)
+        self.later(6)
+        self.assertEqual(self.hook(*call, **kw), (0, ""))
+        self.save("main.tex", self.MINE)
+        self.later(1)
+        self.ol.web("main.tex", self.WEB)
+        self.later(40)
+        self.assertIn("changed on both sides", self.hook("Read", "main.tex")[1])
+        self.assertEqual(self.read("main.tex"), self.WEB)
+        self.later(5)
+        self.ol.upload("main.tex", first)           # only now
+
+    def test_the_first_of_two_quick_saves_arrives_after_a_pull(self):
+        for call, command in ((("Edit", "main.tex"), None), (("Bash",), "sed -i s/a/b/ *.tex")):
+            with self.subTest(call=call):
+                self.quick_saves(*call, command=command)
+                self.later(40)
+                self.assertEqual(self.hook("Read", "b.tex"), (0, ""))
+                self.assertEqual((self.version(), self.read("main.tex")), (self.ol.version, self.WEB))
+                self.ol.upload("main.tex", self.MINE)
+                self.dropbox("main.tex")            # the pulled copy
+                self.assertEqual(self.later_checks("main.tex", "b.tex"), "")
+                self.assertEqual((self.read("main.tex"), self.ol.docs["main.tex"]), (self.WEB, self.WEB))
+                self.later(3600)
+                self.ol.web("main.tex", self.FILES["main.tex"])
+                self.later(100)
+                self.assertEqual(self.hook("Edit", "main.tex")[0], 2)
+                self.hook("Read", "main.tex")
+
+    def test_the_first_of_two_quick_saves_arrives_and_is_edited_on_the_web(self):
+        self.quick_saves("Edit", "main.tex")
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+        self.assertIn("goes on", self.read("main.tex"))
+
+    def test_a_replaced_save_that_was_put_back_on_purpose_and_edited(self):
+        self.replaced_by_a_pull()
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # compare the two first
+        self.later(6)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.save("main.tex", self.MINE)
+        self.later(5)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        self.save("main.tex", self.MINE + "One more.\n")
+        self.ol.upload("main.tex", self.MINE)
+        self.later(40)
+        self.assertEqual(self.later_checks("main.tex"), "")
+        self.assertEqual(self.read("main.tex"), self.MINE + "One more.\n")
+
+    def test_what_quick_saves_after_a_pull_take_out_is_no_loss(self):
+        self.replaced_by_a_pull()
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)
+        self.later(6)
+        self.hook("Read", "main.tex")
+        saves = ["First sentence. Second sentence. Then this.\n", "First sentence. Then this.\n", "Then this.\n"]
+        for text in saves:
+            self.later(5)
+            self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.save("main.tex", text)
+        for text in saves:
+            self.ol.upload("main.tex", text)
+            self.later(40)
+            self.assertEqual(self.hook("Read", "main.tex"), (0, ""))
+            self.assertEqual(self.read("main.tex"), saves[-1])
+
+    def test_a_late_save_after_a_pull_that_brought_an_earlier_text_back(self):
+        self.later(100)
+        self.ol.web("main.tex", self.WEB)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # pulled; Dropbox sends that copy
+        self.later(6)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+        mine = self.WEB + "An agent sentence.\n"
+        self.save("main.tex", mine)
+        self.ol.web_append("main.tex", "Typed after the pull.")
+        self.later(5)
+        self.ol.upload("main.tex", self.WEB)
+        self.later(40)
+        self.assertIn('"Typed after the pull."', self.hook("Read", "main.tex")[1])
+        self.assertEqual(self.read("main.tex"), self.WEB)       # pulled once more
+        self.ol.upload("main.tex", mine)
+        self.later(40)
+        self.hook("Read", "b.tex")
+        self.assertEqual(self.read("main.tex"), self.WEB)
+
+    def test_a_late_save_of_a_file_that_was_left_for_later(self):
+        self.later(1)
+        self.save("main.tex", self.MINE)
+        self.ol.web("main.tex", self.WEB)
+        self.later(400)
+        self.ol.web_append("main.tex", "Still typing.")
+        self.later(5)
+        self.hook("Read", "b.tex")                  # main.tex is left, the version is the newest
+        self.assertEqual((self.version(), self.read("main.tex")), (self.ol.version, self.MINE))
+        self.later(100)
+        self.hook("Read", "main.tex")
+        self.assertIn("Still typing.", self.read("main.tex"))
+        self.ol.upload("main.tex", self.MINE)
+        self.later(10)
+        self.ol.web_append("main.tex", "The co-author goes on.")
+        self.later(100)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+
+    def test_a_late_save_that_the_next_pull_brings_back_here(self):
+        """It reaches Overleaf between the answer of /updates and the download."""
+        for sent in (False, True):   # had the first pulled copy arrived?
+            with self.subTest(sent=sent):
+                self.replaced_by_a_pull()
+                if sent:
+                    self.dropbox("main.tex")
+                self.later(3)
+                self.ol.web_append("main.tex", "The co-author goes on.")
+                self.later(100)
+                real, late = cli.download_zip, [self.MINE]
+
+                def download(pid):
+                    if late:
+                        self.ol.upload("main.tex", late.pop())
+                    return real(pid)
+                cli.download_zip = download
+                said = self.hook("Read", "main.tex")[1]
+                cli.download_zip = real
+                self.assertEqual((late, self.read("main.tex")), ([], self.MINE))
+                said += self.later_checks("main.tex")
+                self.assertEqual(said.count('"A web sentence."'), 1, said)
+                self.later(3600)
+                self.ol.web("main.tex", self.FILES["main.tex"])
+                self.later(100)
+                self.hook("Read", "main.tex")
+                self.later(3600)
+
+    def test_few_and_only_recent_texts_are_noted(self):
+        late = self.data / "late.json"
+        late.write_text(json.dumps({"e" * 24: {"old.tex": {"d" * 64: [None, self.clock.now - 3600]}}}))
+        for i in range(30):
+            self.later(5)
+            self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.append("main.tex", f"Line {i}.")
+        self.assertEqual({key: {rel: len(texts) for rel, texts in entry.items()}
+                          for key, entry in json.loads(late.read_text()).items()},
+                         {PID: {"main.tex": cli.LATE_TEXTS_KEPT}})
+        self.assertLess(late.stat().st_size, 4000)
+        self.later(5)
+        self.hook("Edit", "main.tex")
+        self.patch("_update_json_map", self.refuse_late(cli._update_json_map))
+        self.later(5)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)   # the same text
+        self.later(1800)
+        self.append("b.tex", "Old.")
+        self.later(1800)
+        self.assertEqual(self.hook("Edit", "b.tex")[0], 0)      # saved too long ago to be on its way
+
+    def refuse_late(self, update):
+        def change(path, *a):
+            self.assertNotEqual(path.name, "late.json")
+            return update(path, *a)
+        return change
+
+    def test_a_pulled_copy_that_arrives_late_does_not_undo_newer_web_edits(self):
+        self.later(100)
+        self.ol.web("main.tex", self.WEB)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # pulled; Dropbox sends that copy
+        self.later(5)
+        more = self.WEB + "Typed after the pull.\n"
+        self.ol.web("main.tex", more)
+        self.later(40)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.read("main.tex"), more)
+        self.later(5)
+        self.ol.upload("main.tex", self.WEB)
+        self.later(40)
+        said = self.hook("Read", "main.tex")[1]
+        self.assertTrue(self.read("main.tex") == more or '"Typed after the pull."' in said, said)
+
+    def test_a_pulled_copy_that_arrives_during_a_later_download(self):
+        """The co-author types on. The third pull puts its text over a copy that
+        is still on its way, too, so nothing here is equal to Overleaf's text."""
+        texts = [self.FILES["main.tex"] + "Typed first." + more
+                 for more in ("\n", " Typed second.\n", " Typed second. Typed third.\n")]
+        self.later(100)
+        for text in texts:
+            self.ol.web("main.tex", text)
+            self.later(4)
+            if text is texts[-1]:
+                def download(pid):
+                    self.ol.upload("main.tex", texts[0])
+                    return self.ol.zip()
+                self.patch("download_zip", download)
+            said = self.hook("Edit", "main.tex")[1]
+            self.later(4)
+        self.assertEqual(self.read("main.tex"), texts[0])
+        self.assertIn("Typed third.", said + self.later_checks("main.tex"))
+
+    def test_our_other_computer_goes_back_to_a_text_of_this_one(self):
+        own = self.FILES["main.tex"] + "Version X.\n"
+        self.save("main.tex", own)
+        self.later(20)
+        self.dropbox("main.tex")
+        self.later(700)
+        self.ol.upload("main.tex", own + "A wrong claim.\n")
+        self.later(60)
+        self.hook("Read", "main.tex")
+        self.assertIn("A wrong claim.", self.read("main.tex"))
+        self.later(400)
+        self.ol.upload("main.tex", own)
+        self.later(60)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.read("main.tex"), own)
+
+    def test_a_save_from_our_other_computer_after_such_a_pull_is_pulled(self):
+        self.replaced_by_a_pull()
+        self.later(400)
+        self.ol.upload("main.tex", self.WEB + "From the laptop.\n")
+        self.later(400)
+        self.hook("Read", "main.tex")
+        self.assertIn("From the laptop.", self.read("main.tex"))
+
+    def test_what_was_taken_out_on_purpose_after_a_pull_is_no_loss(self):
+        self.later(100)
+        self.ol.web("main.tex", self.WEB)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)   # pulled
+        self.hook("Read", "main.tex")
+        for text in ("First sentence. Second sentence.\n", "First sentence. Reworded by the agent.\n"):
+            self.later(5)
+            self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.save("main.tex", text)
+            self.later(20)
+            self.dropbox("main.tex")
+            self.later(40)
+            self.assertNotIn("undone", self.hook("Read", "main.tex")[1])
+            self.assertEqual(self.read("main.tex"), text)
+
+    def test_what_was_taken_out_long_before_a_late_save_is_no_loss(self):
+        def agent(change):
+            if self.hook("Edit", "main.tex")[0]:    # asks once about the replaced save
+                self.later(60)
+                self.assertEqual(self.hook("Edit", "main.tex")[0], 0)
+            self.save("main.tex", change(self.read("main.tex")))
+        agent(lambda t: t + "Not sent yet.\n")
+        first = self.read("main.tex")
+        self.later(1)
+        self.ol.web_append("main.tex", "A web sentence.")
+        self.later(40)
+        said = self.hook("Read", "main.tex")[1]                 # pulled over the first save
+        self.assertIn("main.tex", (self.data / "late.json").read_text())
+        self.save("main.tex", first)                            # and taken out on purpose
+        self.later(20)
+        self.dropbox("main.tex")
+        said += self.later_checks("main.tex")
+        self.later(600)
+        agent(lambda t: t + "By the agent.\n")
+        late = self.read("main.tex")
+        self.later(2)
+        self.ol.web_append("main.tex", "Typed much later.")
+        self.later(40)
+        said += self.hook("Read", "main.tex")[1]
+        self.assertIn("much later", self.read("main.tex"))
+        self.later(5)
+        self.ol.upload("main.tex", late)
+        self.later(40)
+        said += self.hook("Read", "main.tex")[1]
+        self.dropbox("main.tex")
+        self.assertNotIn('"A web sentence."', said + self.later_checks("main.tex"))
+        self.assertIn("much later", self.ol.docs["main.tex"])
+
+    def test_few_questions_about_late_saves(self):
+        names = [f"s{i:02}.tex" for i in range(15)]
+        for name in names:
+            self.ol.web(name, "Text.\n")
+        self.later(3600)
+        self.sync()
+        asked = []
+        self.patch("fetch_doc_versions", lambda pid, *a: asked.append(a) or self.ol.doc_versions(*a))
+
+        def round_trip(late):
+            """All saved here, changed on the web, pulled and changed here. Do the
+            saves reach Overleaf before the web edits, or only after the pull?"""
+            for name in names:
+                self.append(name, "Local.")
+            saved = {name: self.read(name) for name in names}
+            for name in names:
+                if not late:
+                    self.dropbox(name)
+                self.ol.web_append(name, "Web.")
+            self.later(100)
+            self.sync()
+            for name in names:
+                if late:
+                    self.ol.upload(name, saved[name])
+                self.append(name, "Agent.")
+            self.later(20)
+            for name in names:
+                self.dropbox(name)
+            self.later(60)
+            asked.clear()
+            self.assertEqual(self.hook("Read", "main.tex")[0], 0)
+            return len(asked)
+        names, every = names[:cli.HISTORY_MAX_QUESTIONS // 2], names
+        self.assertEqual(round_trip(late=False), 0)     # known from the pull: these had arrived
+        names = every
+        self.assertEqual(round_trip(late=True), cli.HISTORY_MAX_QUESTIONS)
+
+    def test_a_loss_before_the_history_page_begins(self):
+        self.race(self.WEB, self.MINE)
+        for i in range(30):
+            self.later(400)
+            self.ol.web_append(("b.tex", "main.tex")[i % 2], f"Line {i}.")
+        self.assertGreater(self.ol.updates()["updates"][-1]["fromV"], self.version())
+        self.later(3600)
+        self.assertIn('"A web sentence."', self.hook("Read", "main.tex")[1])
+
+    def test_many_old_edits_that_nobody_lost_bring_no_warning(self):
+        """After days on another computer the longer page has more web edits
+        followed by a save than are checked."""
+        for i in range(40):
+            self.later(400)
+            self.ol.web_append("main.tex", f"Web {i}.")
+            self.later(400)
+            self.ol.upload("main.tex", self.ol.docs["main.tex"] + f"From the laptop {i}.\n")
+        for i in range(30):
+            self.later(400)
+            self.ol.web_append("b.tex", f"Line {i}.")
+        self.later(3600)
+        text = self.hook("Read", "main.tex")[1]
+        self.assertIn("pulled", text)
+        self.assertNotIn("could not be checked", " ".join(text.split()))
+
+    def test_the_longer_page_does_not_change_what_is_pulled(self):
+        self.ol.web("main.tex", self.WEB)
+        for i in range(30):
+            self.later(400)
+            self.ol.web_append("b.tex", f"Line {i}.")
+        self.save("main.tex", self.MINE)    # newer than all of them
+        self.later(3600)
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 2)
+        self.assertEqual(self.read("main.tex"), self.MINE)
+        self.assertEqual(self.aside("conflicts"), [self.WEB])
+
     def damaged_download(self, text):
         """Overleaf's zip with one wrong bit in the file that holds `text`."""
         def download(pid):
@@ -3616,7 +4165,7 @@ class DamagedStateTests(SimTest):
         self.later(100)
         self.hook("Read", "main.tex")
         saved = {p: p.read_text() for p in self.data.glob("*.json")}
-        self.assertIn(self.data / "extracted.json", saved)
+        self.assertLessEqual({self.data / "extracted.json", self.data / "late.json"}, set(saved))
         for path, text in saved.items():
             for bad, inner in itertools.product((None, 3, "x", [[]], {"a": None}), (False, True)):
                 with self.subTest(file=path.name, bad=bad, inner=inner):
@@ -3701,6 +4250,249 @@ class SharedFolderTests(SimTest):
 
     def test_search_is_let_through(self):
         self.assertEqual(self.hook("Bash", command=f"grep -rn base '{self.folder.parent}'", cwd="/")[0], 0)
+
+
+class CommandWithoutNamesTests(SimTest):
+    """Commands that change LaTeX files which only a script, a copied folder or a repository knows."""
+    FILES = {"main.tex": "intro\n", "refs.bib": "r\n", "tables/t1.tex": "1\n", "tables/t2.tex": "2\n"}
+
+    def setUp(self):
+        super().setUp()
+        self.synced()
+        self.code = self.data.parent / "code"
+        self.put(self.code, {"out/tables/t1.tex": "new\n", "export.py": f"open('{self.folder.as_posix()}/tables/t1.tex', 'w').write('x')\n"})
+        for name in self.FILES:
+            self.hook("Read", name)
+
+    def put(self, folder, files):
+        for name, text in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+
+    def run_in(self, folder, command):
+        return self.hook("Bash", command=command, cwd=folder)[0]
+
+    def test_a_script_next_to_the_paper(self):
+        self.ol.web_append("tables/t1.tex", "WEB")
+        self.later(300)
+        self.assertEqual(self.run_in(self.code, "python3 export.py"), 2)
+        self.assertIn("WEB", self.read("tables/t1.tex"))
+        self.hook("Read", "tables/t1.tex")
+        self.assertEqual(self.run_in(self.code, "python3 export.py"), 0)
+
+    def test_a_change_of_another_file_does_not_stop_it(self):
+        self.ol.web_append("main.tex", "WEB")
+        self.later(300)
+        for command in ("python3 export.py", f"cp -r out/tables/ '{self.folder}/tables/'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_in(self.code, command), 0)
+                self.assertIn("WEB", self.read("main.tex"))
+
+    def test_a_paper_in_a_folder_of_a_repository(self):
+        """`git pull` changes the paper although the command names only the repository."""
+        dropbox, repo = self.folder.parent.parent.parent, self.data.parent / "repo"
+        self.put(repo.parent, {"repo/.git/HEAD": "", "other/.git/HEAD": "", "other/notes.tex": "n\n"})
+        commands = ("git pull", "git stash", "tar xzf new.tgz", "unzip -o new.zip", "git -C . reset --hard")
+        self.ol.web_append("main.tex", "WEB")
+        self.later(300)
+        for command in commands:   # they don't change the projects in Apps/Overleaf
+            self.assertEqual(self.run_in(dropbox, command), 0)
+        self.folder = self.folder.rename(repo / "paper")   # linked by hand
+        (self.data / "folders.json").write_text(json.dumps({PID: str(self.folder)}))
+        self.hook("Read", "main.tex")
+        self.later(60)
+        for command in commands:
+            with self.subTest(command=command):
+                self.ol.web_append("main.tex", command)
+                self.later(300)
+                self.assertEqual(self.run_in(repo, command), 2)
+                self.hook("Read", "main.tex")
+                self.assertEqual(self.run_in(repo, command), 0)
+        self.ol.web_append("main.tex", "MORE")
+        self.later(300)
+        for command in ("cd other && git pull", "git -C other pull"):
+            self.assertEqual(self.run_in(repo.parent, command), 0)
+        self.assertEqual(self.run_in(self.code, "git pull"), 0)
+
+    def put_loop(self):
+        self.put(self.code, {"loop.py": f"P = '{self.folder.as_posix()}'\nprint(open(P + '/main.tex').read())\n"
+                                        "for n in names:\n    open(f'{P}/tables/{n}.tex', 'w').write('x')\n"})
+
+    def test_a_file_that_was_deleted_on_the_web(self):
+        """The script names main.tex, but it may write the outdated copy as well."""
+        self.put_loop()
+        self.ol.web_remove("tables/t2.tex")
+        self.later(300)
+        for _ in range(2):
+            self.assertEqual(self.run_in(self.code, "python3 loop.py"), 2)
+            self.later(60)
+        self.assertEqual(self.run_in(self.code, "python3 export.py"), 0)     # writes only t1.tex
+        (self.folder / "tables/t2.tex").unlink()
+        self.assertEqual(self.run_in(self.code, "python3 loop.py"), 0)
+
+    def test_a_script_that_may_write_a_file_that_is_edited_on_the_web_now(self):
+        """It gets the newest text of that file, although it does not name it."""
+        self.put_loop()
+        self.ol.web_append("tables/t2.tex", "WEB")
+        self.later(5)
+        self.assertEqual(self.run_in(self.code, "python3 loop.py"), 2)
+        self.assertIn("WEB", self.read("tables/t2.tex"))
+
+    def test_a_file_that_somebody_is_typing_in_and_the_script_does_not_write(self):
+        """Pulling it would send it back to Overleaf, over what is typed meanwhile."""
+        self.put_loop()
+        paper = self.folder.as_posix()
+        self.put(self.code, {
+            "path.py": f"PAPER = Path('{paper}')\nfor n in names:\n    (PAPER / 'tables' / f'{{n}}.tex').write_text('x')\n",
+            "Makefile": f"tables:\n\tpython3 gen.py\n\tcp out/tables/*.tex '{paper}/tables/'\n", "gen.py": "open(f'out/tables/{n}.tex', 'w')\n"})
+        self.put(self.folder, {"code/rel.py": "for n in names:\n    open(f'tables/{n}.tex', 'w').write('x')\n",
+                               "code/up.py": "ROOT = Path(__file__).resolve().parent.parent\nfor n in names:\n    (ROOT / 'tables' / f'{n}.tex').write_text('x')\n"})
+        for folder, command in (
+                (self.code, "python3 path.py"), (self.code, "make tables"), (self.code, f"python3 gen.py; cp -r out/tables/ '{paper}/tables/'"),
+                (self.folder, "python3 code/up.py"),
+                # ... and the command names a file, too
+                (self.code, f"python3 path.py && head -5 '{paper}/tables/t1.tex'"), (self.code, f"make tables && ls '{paper}'/tables/*.tex"),
+                (self.code, f"python3 path.py && cd '{paper}' && latexmk -pdf main.tex"), (self.folder, "python3 code/rel.py && latexmk -pdf main.tex"),
+                (self.folder, "python3 code/rel.py > tables/t2.tex")):
+            with self.subTest(command=command):
+                self.ol.web_append("refs.bib", "TYPING")
+                self.later(5)
+                self.assertEqual(self.run_in(folder, command), 0)
+                self.assertNotIn("TYPING", self.read("refs.bib"))
+        self.ol.web_append("tables/t1.tex", "TYPING")   # this one it may write
+        self.later(5)
+        self.assertEqual(self.run_in(self.folder, "python3 code/rel.py && latexmk -pdf main.tex"), 2)
+        self.assertIn("TYPING", self.read("tables/t1.tex"))
+
+    def test_a_file_that_somebody_is_typing_in_and_the_command_may_write(self):
+        self.put_loop()
+        self.put(self.code, {"all.py": f"for f in Path('{self.folder.as_posix()}').rglob('*.tex'):\n    f.write_text(fix(f.read_text()))\n"})
+        self.put(self.folder, {".git/HEAD": "", "rel.py": "for n in names:\n    open(f'tables/{n}.tex', 'w').write('x')\n",
+                               "top.py": "t = open('main.tex').read()\nfor n in names:\n    open(f'{n}.tex', 'w').write('x')\n"})
+        for i, (folder, command) in enumerate((
+                (self.code, "python3 all.py"), (self.folder, "python3 ../../../../code/all.py; wc -l main.tex"), (self.folder, "python3 rel.py && git pull"),
+                (self.folder, "python3 top.py; head main.tex"), (self.folder, "python3 rel.py; bin/gen; ls main.tex"),
+                (self.code, f"python3 loop.py && cp -r out/. '{self.folder}/'"), (self.code, f"tar xf o.tar -C '{self.folder}' && python3 loop.py"))):
+            with self.subTest(command=command):
+                self.ol.web_append("refs.bib", f"TYPING{i}")
+                self.later(5)
+                self.assertEqual(self.run_in(folder, command), 2)
+                self.assertIn(f"TYPING{i}", self.read("refs.bib"))
+                self.hook("Read", "refs.bib")
+                self.later(200)
+
+    def test_a_file_in_the_top_folder_besides_those_with_built_names(self):
+        paper = self.folder.as_posix()
+        loop = "for n in names:\n    open(f'{P}/tables/{n}.tex', 'w').write('x')\n"
+        scripts = (f"P = '{paper}'\n{loop}open(f'{{P}}/main.tex', 'w').write('x')\n",
+                   f"P = Path('{paper}')\ndef save(folder, n):\n    (folder / f'{{n}}.tex').write_text('x')\nsave(P / 'tables', 't1')\nsave(P, 'main')\n",
+                   f"P = '{paper}'\n{loop}for n in ('main', 'numbers'):\n    open(f'{{P}}/{{n}}.tex', 'w').write('x')\n",
+                   f"T = Path('{paper}/tables')\nfor n in names:\n    (T.parent / f'{{n}}.tex').write_text('x')\n")
+        for i, text in enumerate(scripts):
+            with self.subTest(script=text):
+                self.put(self.code, {f"s{i}.py": text})
+                self.ol.web_append("main.tex", f"TYPING{i}")
+                self.later(5)
+                self.assertEqual(self.run_in(self.code, f"python3 s{i}.py"), 2)
+                self.assertIn(f"TYPING{i}", self.read("main.tex"))
+                self.hook("Read", "main.tex")
+                self.later(200)
+
+    def test_the_command_names_a_file_and_a_script_changes_others(self):
+        fix = "s = open(p).read(); open(p, 'w').write(s.replace('a', 'b'))"
+        self.put(self.folder, {
+            "all.py": "import os\nprint('main.tex')\nos.system('sed -i.bak s/a/b/ */*.tex')\n",
+            "starts.py": f"for line in open('main.tex'):\n    if line.startswith('\\\\input{{'):\n        p = line.strip()[7:-1]\n        {fix}\n",
+            "inputs.js": "const m = fs.readFileSync('main.tex', 'utf8');\nm.replace(/\\\\input\\{([^}]+)\\}/g, (_, f) => fs.writeFileSync(f, 'x'));\n",
+            "names.pl": "for my $f (qw(t1.tex t2.tex)) { open(my $h, '>', \"tables/$f\"); print $h 'x'; }\n",
+            "blind.py": f"p = sys.stdin.readline() + '.tex'\n{fix}\n"})
+        for i, script in enumerate(("python3 all.py", "python3 starts.py", "node inputs.js", "perl names.pl", "python3 blind.py")):
+            for command in (script, f"sed -i s/a/b/ main.tex; {script}"):
+                with self.subTest(command=command):
+                    self.ol.web_append("tables/t2.tex", f"TYPING{i}")
+                    self.later(5)
+                    self.assertEqual(self.run_in(self.folder, command), 2)
+                    self.assertIn(f"TYPING{i}", self.read("tables/t2.tex"))
+                    self.hook("Read", "tables/t2.tex")
+                    self.later(200)
+
+    def test_a_script_with_the_folder_in_a_variable(self):
+        """It names its file, so an edit elsewhere in the paper does not stop it."""
+        eol = "\r\n" if os.linesep == "\n" else "\n"      # each system reads files of the other one
+        paper, near = self.folder.as_posix(), os.path.relpath(self.folder, self.code).replace(os.sep, "/")
+        self.put(self.code, {
+            "a.do": f'global paper "{paper}"\nesttab using "$paper/tables/t1.tex", replace\n',
+            "b.do": f'global paper "{near}"{eol}global tables "$paper/tables"\nesttab using "$tables/t1.tex", replace\n',
+            "c.py": f"PAPER = '{near}'\nwith open(f'{{PAPER}}/tables/t1.tex', 'w') as f:\n    f.write('x')\n",
+            "d.R": f'paper <- "{paper}"\nwriteLines("x", glue("{{paper}}/tables/t1.tex"))\n'})
+        scripts = ("stata-mp -b do a.do", "stata -b do b.do", "python3 c.py", "Rscript d.R")
+        for changed, code in (("refs.bib", 0), ("tables/t1.tex", 2)):
+            for command in scripts:
+                with self.subTest(changed=changed, command=command):
+                    self.ol.web_append(changed, "WEB")
+                    self.later(300)
+                    self.assertEqual(self.run_in(self.code, command), code)
+                    self.hook("Read", changed)
+
+    def test_code_in_the_command_that_names_one_file_and_builds_other_names(self):
+        code = ("python3 - <<'E'\nopen('main.tex', 'w').write('x')\nfor n in ('t1', 't2'):\n"
+                "    open(f'tables/{n}.tex', 'w').write('x')\nE")
+        self.ol.web_append("tables/t2.tex", "WEB")
+        self.later(300)
+        self.hook("Read", "main.tex")       # pulls t2.tex, too, and nobody reads it
+        self.assertEqual(self.run_in(self.folder, code), 2)
+        self.hook("Read", "tables/t2.tex")
+        self.assertEqual(self.run_in(self.folder, code), 0)
+        self.ol.web_append("tables/t2.tex", "TYPING")
+        self.later(5)
+        self.assertEqual(self.run_in(self.folder, code), 2)
+        self.assertIn("TYPING", self.read("tables/t2.tex"))
+
+    def test_a_variable_with_a_folder_that_can_have_another_value(self):
+        paper = self.folder.as_posix()
+        self.put(self.folder, {"appendix/t1.tex": "a\n"})
+        write = "    p = Path(out).parent / 'appendix' / 't1.tex'\n    open(f'{out}/t1.tex', 'w').write(text)\n    p.write_text(text)\n"
+        self.put(self.code, {"par.py": f"out = '{paper}/tables'\ndef write(\n    text,\n    out,\n):\n{write}",
+                             "loop.py": f"OUT = '{paper}/tables'\nfor n, OUT in jobs:\n    open(f'{{OUT}}/t1.tex', 'w').write(n)\n"})
+        for script in ("par.py", "loop.py"):
+            with self.subTest(script=script):
+                self.ol.web_append("tables/t2.tex", "WEB")
+                self.later(300)
+                self.assertEqual(self.run_in(self.code, f"python3 {script}"), 2)
+                self.hook("Read", "tables/t2.tex")
+
+    def test_files_that_a_script_makes_and_the_command_copies(self):
+        self.put(self.code, {"gen.py": "for n in names:\n    open(f'out/tables/{n}.tex', 'w').write('x')\n"})
+        self.ol.web_append("refs.bib", "WEB")
+        self.later(300)
+        self.hook("Read", "main.tex")            # pulls refs.bib, too
+        self.assertIn("WEB", self.read("refs.bib"))
+        for copy in ("cp", "mv", "rsync -a"):
+            with self.subTest(copy=copy):
+                self.assertEqual(self.run_in(self.code, f"python3 gen.py && {copy} out/tables/*.tex '{self.folder}/tables/'"), 0)
+        self.ol.web("tables/t4.tex", "WEB\n")    # made there and by the script: this call pulls it
+        self.later(300)
+        self.assertEqual(self.run_in(self.code, f"python3 gen.py && cp out/tables/*.tex '{self.folder}/tables/'"), 2)
+        self.hook("Read", "tables/t4.tex")
+        self.ol.web_append("tables/t1.tex", "WEB")
+        self.later(300)
+        self.hook("Read", "main.tex")
+        self.assertEqual(self.run_in(self.code, f"F=(out/tables/*.tex); cp \"${{F[@]}}\" '{self.folder}/tables/'"), 2)
+
+    def test_text_that_was_pulled_earlier_and_not_read(self):
+        """What a copied folder or a script names does not stand for all that the command changes."""
+        self.ol.web_append("tables/t2.tex", "WEB")
+        self.later(300)
+        self.assertEqual(self.hook("Read", "main.tex")[0], 0)
+        self.assertIn("WEB", self.read("tables/t2.tex"))
+        self.put_loop()
+        for command in ("python3 loop.py", f"find '{self.folder}' -name '*.tex' | python3 loop.py",
+                        f"sed s/1/2/ a.txt > out/tables/t2.tex; cp -r out/tables/ '{self.folder}/tables/'",
+                        f"python3 gen.py; cp out/tables/*.tex '{self.folder}/tables/'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_in(self.code, command), 2)
+        self.hook("Read", "tables/t2.tex")
+        self.assertEqual(self.run_in(self.code, "python3 loop.py"), 0)
 
 
 class CommandTests(SimTest):
@@ -3914,6 +4706,23 @@ class CommandTests(SimTest):
             self.assertEqual(code, 0, err)
             self.assertIn("LOCAL", self.read("main.tex"))
         self.assertEqual(self.run_cmd(cli.cmd_sync, "--force", str(self.folder))[0], 0)
+        self.assertNotIn("LOCAL", self.read("main.tex"))
+
+    def test_force_in_a_subfolder_does_not_mean_the_whole_project(self):
+        self.ol.web("fig/plot.pdf", "PDF")
+        self.sync()
+        self.later(600)
+        self.append("main.tex", "LOCAL")
+        self.later(60)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.folder / "fig")
+        code, _, err = self.run_cmd(cli.cmd_sync, "--force")
+        self.assertEqual(code, 2)
+        self.assertIn("is a folder inside the project, so nothing was changed", err)
+        self.assertIn("LOCAL", self.read("main.tex"))
+        self.assertEqual(self.run_cmd(cli.cmd_sync)[0], 0)
+        os.chdir(self.folder)
+        self.assertEqual(self.run_cmd(cli.cmd_sync, "--force")[0], 0)
         self.assertNotIn("LOCAL", self.read("main.tex"))
 
     def test_the_hook_does_not_stop_our_own_commands(self):

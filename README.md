@@ -9,10 +9,10 @@
 
 You or a co-author edits the paper on overleaf.com. That edit reaches your Dropbox folder only minutes later, often after 10–20 minutes (what we see; Overleaf gives no figure). If Claude Code or Codex CLI works on the local `.tex` file in the meantime, it edits an old copy, and saving it replaces the newer text on Overleaf. The tool call reports success, and nothing warns you.
 
-`overleaf-sync-now` asks Overleaf before each read or edit the agent makes in a Dropbox-synced Overleaf folder, and pulls in what changed first.
+`overleaf-sync-now` asks Overleaf before the agent reads or edits a LaTeX file in a Dropbox-synced Overleaf folder, and pulls in what changed first.
 
 - **It runs by itself**, as a hook in Claude Code and Codex CLI, with an agent skill and a small command-line tool. A check takes about a second, a pull 5–10 seconds.
-- **It keeps both versions.** Every local file is backed up before it is replaced. The agent's edit is blocked when the file has just changed on the web, when both sides changed it, or when it is not clear which Overleaf project the folder is. A web edit that a Dropbox save has already overwritten is recovered from the project's history and reported.
+- **It keeps both versions.** A local file is backed up before a pull replaces it. The agent's edit is blocked when the file has just changed on the web, when both sides changed it, or when it is not clear which Overleaf project the folder is. If a Dropbox save has already overwritten a web edit, the tool usually finds it in the project's history, saves the web version and tells you.
 - **Your Dropbox setup stays as it is**, and so does the sync between your devices.
 
 ### Is this for you?
@@ -23,7 +23,7 @@ You or a co-author edits the paper on overleaf.com. That edit reaches your Dropb
 
 If nobody else edits the paper and you never edit it on overleaf.com, your local copy is never old and you don't need this.
 
-**Or Overleaf's own MCP server?** Since December 2026 Overleaf has an [official MCP server](https://docs.overleaf.com/integrations-and-add-ons/overleaf-mcp) that lets Claude, Claude Code, ChatGPT and Codex edit a project directly on overleaf.com. It avoids stale copies altogether, so use it if it covers you. As of 24 December 2026 it covers projects you own, on an individual paid plan, and Overleaf is still rolling it out, so you may not have it yet. This tool is for the rest: projects somebody else owns, group and Commons plans, and work that needs the files on your disk (compiling, scripts, figures, git). Don't let an agent edit the same file through both routes in one task.
+**Or Overleaf's own MCP server?** Since December 2026 Overleaf has an [official MCP server](https://docs.overleaf.com/integrations-and-add-ons/overleaf-mcp) that lets Claude, Claude Code, ChatGPT and Codex edit a project directly on overleaf.com. It avoids stale copies altogether, so use it if it covers you. As of 25 December 2026 it covers projects you own, on an individual paid plan, and Overleaf is still rolling it out, so you may not have it yet. This tool is for the rest: projects somebody else owns, group and Commons plans, and work that needs the files on your disk (compiling, scripts, figures, git). Don't let an agent edit the same file through both routes in one task.
 
 ---
 
@@ -33,19 +33,24 @@ If nobody else edits the paper and you never edit it on overleaf.com, your local
 
 - **git**, because the install command fetches the tool from GitHub. macOS: run `xcode-select --install` (or `brew install git`); on a fresh Mac, `git` is only a stub that offers to install the Command Line Tools. Windows: `winget install Git.Git`. Linux: your package manager's `git`.
 - The **Dropbox desktop app**, with Overleaf's Dropbox sync turned on for your account.
-- **uv**. The Manual install commands below install it; the agent prompt asks the agent to install it if it is missing.
+- **uv**, which installs the tool. You don't have to get it yourself: both ways below do that.
 
 In Claude Code or Codex CLI, paste this prompt:
 
 ```text
-Install overleaf-sync-now v0.6.0 with `uv tool install --from git+https://github.com/hanlulong/overleaf-sync-now@v0.6.0 overleaf-sync-now` (install uv first from https://docs.astral.sh/uv/ if `uv` is missing), then run `overleaf-sync-now install`.
+Install overleaf-sync-now v0.7.0 with `uv tool install --from git+https://github.com/hanlulong/overleaf-sync-now@v0.7.0 overleaf-sync-now` (install uv first from https://docs.astral.sh/uv/ if `uv` is missing), then run `overleaf-sync-now install`.
 ```
 
 The agent installs everything and runs setup. **Restart the agent afterward** (`/exit` then `claude` in Claude Code; equivalent in Codex). Claude Code usually picks up the hook without that; `/hooks` shows whether it did. In **Codex CLI**, also run `/hooks` once and trust the `overleaf-sync-now` hook: Codex skips new hooks until you do. Use Codex 0.166 or later (0.174 or later on Windows): older versions tell the hook the wrong folder, or don't pass on its "block" answer.
 
-If install ends with **AUTH NOT YET CAPTURED** (on any OS), run `overleaf-sync-now login` yourself in a terminal: a browser opens (your installed Chrome or Edge; otherwise the tool downloads Chromium, about 300 MB) and you log into Overleaf there. If the terminal says `command not found`, open a new window; if that does not help, run `~/.local/bin/overleaf-sync-now login` (Windows PowerShell: `& "$env:USERPROFILE\.local\bin\overleaf-sync-now.exe" login`). Overleaf ends a session after about 5 days without use, so after a longer break you have to log in again. This is also the fix on Windows with Chrome 127 or later and for Safari users on macOS, where reading the browser's own cookies doesn't work. [Details](docs/authentication.md). Never paste your Overleaf cookie into an AI chat.
+If install ends with **AUTH NOT YET CAPTURED**, run `overleaf-sync-now login` yourself in a terminal and log into Overleaf in the browser window that opens. Expect this on Windows with Chrome 127 or later and on macOS with Safari, where reading the browser's own cookies doesn't work ([details](docs/authentication.md)).
 
-*macOS: while `install`, `setup`, `status`, `doctor`, `sync`, `diff` or `projects` look for an existing Overleaf login in your browsers, macOS may ask for your login keychain password to let `security` read "Chrome Safe Storage" (or another browser's key). Choose **Allow** to use that login, or **Deny** and run `overleaf-sync-now login` instead. Avoid **Always Allow**: it adds the `security` tool to that key's access list, so any program that runs `security` can read the key later without a prompt. `sync`, `diff` and `projects` stop trying for an hour after a failure. The hook itself never touches the keychain.*
+- If the terminal says `command not found`, open a new window; if that does not help, run `~/.local/bin/overleaf-sync-now login` (Windows PowerShell: `& "$env:USERPROFILE\.local\bin\overleaf-sync-now.exe" login`).
+- The window is your installed Chrome or Edge; without them the tool downloads Chromium, about 300 MB.
+- Overleaf ends a session after about 5 days without use. The agent's next edit is then blocked until you run `login` again.
+- The login is stored on your computer and sent only to overleaf.com ([SECURITY.md](SECURITY.md)). Never paste your Overleaf cookie into an AI chat.
+
+*macOS may ask for your login keychain password so that `security` can read "Chrome Safe Storage" (or another browser's key): `install` and some other commands of this tool look for an existing Overleaf login in your browsers. Choose **Allow** to use that login, or **Deny** and run `overleaf-sync-now login` instead. Avoid **Always Allow**: any program that runs `security` could then read that key without a prompt. The hook itself never touches the keychain ([details](docs/authentication.md#the-macos-keychain-prompt)).*
 
 <details>
 <summary><b>Manual install</b> (no AI agent)</summary>
@@ -54,7 +59,7 @@ If install ends with **AUTH NOT YET CAPTURED** (on any OS), run `overleaf-sync-n
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh && \
   export PATH="$HOME/.local/bin:$PATH" && \
-  uv tool install --from git+https://github.com/hanlulong/overleaf-sync-now@v0.6.0 overleaf-sync-now && \
+  uv tool install --from git+https://github.com/hanlulong/overleaf-sync-now@v0.7.0 overleaf-sync-now && \
   overleaf-sync-now install
 ```
 
@@ -64,7 +69,7 @@ If uv says `~/.local/bin` is not on your PATH, run `uv tool update-shell` and op
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-uv tool install --from git+https://github.com/hanlulong/overleaf-sync-now@v0.6.0 overleaf-sync-now
+uv tool install --from git+https://github.com/hanlulong/overleaf-sync-now@v0.7.0 overleaf-sync-now
 overleaf-sync-now install
 ```
 
@@ -72,12 +77,14 @@ overleaf-sync-now install
 
 **Upgrading:** use the command in [docs/operations.md](docs/operations.md#upgrading), then re-run `overleaf-sync-now install`, which brings the hooks and the skill up to date. After an upgrade from 0.5, the first check of each project compares every file once, so it takes as long as a first sync. In Codex, run `/hooks` and trust the entry if it asks. Until you re-run install, `overleaf-sync-now status` shows `Install: NEEDS ATTENTION`.
 
+**Removing:** run `overleaf-sync-now uninstall`, which takes out the hooks and the skill, and only then `uv tool uninstall overleaf-sync-now` ([details](docs/operations.md#uninstalling)).
+
 ### Verify
 
 After the restart, ask the agent to read a `.tex` file in one of your Overleaf folders. Then, in a terminal:
 
 ```bash
-cd ~/Dropbox/Apps/Overleaf/<project>   # macOS with a newer Dropbox: ~/Library/CloudStorage/Dropbox/Apps/Overleaf/<project>
+cd ~/Dropbox/Apps/Overleaf/"<project>"   # macOS with a newer Dropbox: ~/Library/CloudStorage/Dropbox/Apps/Overleaf/"<project>"
 overleaf-sync-now status   # login, linked project, last sync
 ```
 
@@ -97,21 +104,23 @@ overleaf-sync-now status   # login, linked project, last sync
   <img src="docs/workflow.svg" alt="Workflow: AI agent edit triggers PreToolUse hook, which probes Overleaf's version history (/updates), and only when web-side edits exist does it download the zip and extract changed files. Then the AI edits the fresh local file." width="100%">
 </p>
 
-1. **The hook** runs before every Claude Code `Read` / `Edit` / `Write` / `Grep` / `Bash` / `PowerShell` call and every Codex CLI `apply_patch` / `Bash` call that touches a `.tex` / `.bib` / `.cls` / `.sty` / `.bst` file. In shell commands and Codex patches the tool looks for the files they read or change. Everything else passes through.
-2. **It finds the project.** `…/Apps/Overleaf/<name>/` is matched to the Overleaf project of that name, without trashed and archived ones, and remembered in a small `.overleaf-project` file in the folder. If two projects share the name, the tool does not guess: it lists them and asks. A copied or renamed project folder is matched by its own name, not to the original. `overleaf-sync-now link <id>` sets the link by hand.
-3. **It asks Overleaf what changed** (`GET /project/<id>/updates`, the history behind Overleaf's own History panel). Nothing new, or only your own saves coming back through Dropbox: done, no download. A change made on the web, or by a co-author through their Dropbox: the project zip is downloaded once and only the changed files are written. A file that somebody is typing in on overleaf.com right now is left for later, unless the agent reads or edits that very file: the pulled copy goes back to Overleaf through Dropbox and would undo what is typed in the meantime. `sync` by hand does not wait like this, and neither does a check that compares the whole project (a first sync, the first check after an upgrade, a long gap).
-4. **It keeps your local edits.** A file saved here in the last 30 seconds is not touched. A file that only you changed is left alone. If both sides changed a file, Overleaf's version is pulled, the local one goes to the backups, and the agent is told to compare them. On a first sync, or when a long gap means that the whole project has to be compared, a local file that is newer than Overleaf's last change to it is kept instead, and Overleaf's version is saved under `conflicts/` (see below).
-5. **It blocks an edit that would destroy text**, with instructions for the agent. This happens when:
+1. **The hook** runs before every Claude Code `Read` / `Edit` / `Write` / `Grep` / `Bash` / `PowerShell` call and every Codex CLI `apply_patch` / `Bash` call that touches a `.tex` / `.bib` / `.cls` / `.sty` / `.bst` file. In shell commands and Codex patches the tool looks for the files they read or change. Other files (`.Rnw`, `.tikz`, `.md`, figures) are not checked before an edit, and an overwritten web edit to one of them is not reported.
+2. **It finds the project.** `…/Apps/Overleaf/<name>/` is matched to the Overleaf project of that name, without trashed and archived ones, and remembered in a small `.overleaf-project` file in the folder. If two projects share the name, it links the one whose recent Dropbox saves match the files here; if that does not settle it, it lists them and asks. A copied or renamed project folder is matched by its own name, not to the original. `overleaf-sync-now link <id>` sets the link by hand.
+3. **It asks Overleaf what changed** (`GET /project/<id>/updates`, the history behind Overleaf's own History panel). Nothing new, or only your own saves coming back through Dropbox: done, no download. A change made on the web, or by a co-author through their Dropbox: the project zip is downloaded once and only the changed files are written. A file that somebody is typing in on overleaf.com right now is left for later, unless the agent reads or edits that very file: the pulled copy goes back to Overleaf through Dropbox and would undo what is typed in the meantime. `sync` by hand does not wait like this, and neither does a check that compares the whole project (a first sync, the first check after an upgrade, a long gap). So don't run `sync` while somebody is typing on overleaf.com.
+4. **It keeps your local edits.** A file saved here in the last 30 seconds is not touched. A file that only you changed is left alone. If both sides changed a file, Overleaf's version is pulled, the local one goes to the backups, and the agent is told to compare them. On a first sync, after a long gap (the whole project is compared then), or when the other change came through a co-author's Dropbox, a local file that is newer than Overleaf's last change to it is kept instead, and Overleaf's version is saved under `conflicts/` (see below).
+5. **It blocks an edit that would destroy text** and tells the agent what to do; mostly the agent reads the file again and repeats its edit. If it needs you, it says so ([the messages explained](docs/troubleshooting.md)). The tool blocks an edit when:
    - it cannot tell which Overleaf project the folder is, or you are not logged in;
    - the file was changed by the pull that just ran (the agent has to read it again);
-   - the file changed on both sides and the two versions have not been compared yet;
+   - the file changed on both sides and the agent has not been told yet to compare the two versions;
    - the file is known to have changed on Overleaf but could not be downloaded or written, or a long gap leaves open which files changed and the download fails;
    - the file was deleted or renamed on overleaf.com.
 
-   Reading is never blocked. If Overleaf cannot be reached at all (offline, rate limit), the call goes ahead with a note, unless an earlier check already found a change to that file.
-6. **It reports web edits that were overwritten anyway.** Overleaf does not merge a file that arrives from Dropbox; it replaces its own copy. If a web edit that had not been pulled yet was lost that way, the next check sees it in the history, saves the web version and quotes the lost sentences to you and the agent.
+   Reading is never blocked. If Overleaf gives no usable answer (offline, rate limit, server error), the call goes ahead with a note, unless a change to that file is already known.
+6. **It reports web edits that were overwritten anyway.** Overleaf does not merge a file that arrives from Dropbox; it replaces its own copy. If a web edit was lost that way, a later check usually sees it in the history, saves the web version and quotes the lost sentences to you and the agent. After the agent's last save no check comes until the project is next used, so run `overleaf-sync-now sync` a minute or two after the agent has finished.
 
-Backups are in `<DATA_DIR>/backups/<project>/<timestamp>/` for 30 days, the other side of a conflict in `<DATA_DIR>/conflicts/<project>/<timestamp>/` until you delete it. `<DATA_DIR>` is `~/.overleaf-sync` (`~/.claude/overleaf-data` on older installs) and `<project>` is the 24-character id in the project's Overleaf URL; `overleaf-sync-now status <folder>` prints both. To restore a file, copy it back into the project folder.
+Replaced local versions are in `<DATA_DIR>/backups/<project>/<timestamp>/` for 30 days, saved web versions in `<DATA_DIR>/conflicts/<project>/<timestamp>/` until you delete them. `<DATA_DIR>` is `~/.overleaf-sync` (`~/.claude/overleaf-data` on older installs) and `<project>` is the 24-character id in the project's Overleaf URL; `overleaf-sync-now status <folder>` prints both.
+
+**To get text back**, copy the passages you miss from the saved file into the file in the project folder. A whole backup copied back also undoes the web edits that the pull had brought, on Overleaf too. The tool keeps no copy of what the agent itself changes; for that, use the project's History on overleaf.com.
 
 Reads share one check per project per 30 s; writes check again after 3 s. A folder under `Apps/Overleaf/` that is not an Overleaf project can be opted out with an empty `.overleaf-sync-ignore` file in it, a real project with the `OVERLEAF_SYNC_IGNORE` variable ([details](docs/operations.md#turning-the-hook-off-for-a-folder)).
 
@@ -121,14 +130,25 @@ For deeper details, see [`docs/architecture.md`](docs/architecture.md).
 
 ## Known limitations
 
-- **A web edit made while the agent is working on the same file can still be overwritten.** The hook checks just before the call. An edit made on overleaf.com between that check and the moment Overleaf has processed the agent's save is replaced: Overleaf does not merge what arrives from Dropbox. The same holds when the agent only reads the file and the hook pulls it, because Dropbox uploads the pulled copy as well. That gap is usually well under a minute, but it includes the time a permission prompt waits for you and any Dropbox delay. The tool cannot prevent this; it finds it at the next check, saves the web version and reports it (since 0.6.0). When a co-author's and your own Dropbox save arrive within five minutes of each other, Overleaf's history shows them as one entry, and a loss between those two is not detected. Neither is one where Dropbox took more than half an hour to bring the web edit to your computer. The project's History on overleaf.com has the earlier versions, but if the project's owner is on Overleaf's free plan, it [shows only the last 24 hours](https://docs.overleaf.com/writing-and-editing/history-and-versioning) and labeled versions. Background: [issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2).
+- **Don't edit a file on overleaf.com while the agent is working on it: that edit can still be overwritten.** The hook checks just before the call. What is typed on overleaf.com between that check and the moment Overleaf has processed the agent's save is replaced, because Overleaf does not merge what arrives from Dropbox ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)). The same holds when the agent only reads the file and the hook pulls it, because Dropbox uploads the pulled copy as well. The gap is usually well under a minute, but it includes the time a permission prompt waits for you and any Dropbox delay. A later check usually finds the loss, saves the web version and reports it. It can miss one when
+  - several quick saves of the same file reach Overleaf late, after a pull has replaced them here, and the hook did not see each of them (saves in your editor, or a script that saves a file more than once);
+  - a co-author's and your own Dropbox save arrive within five minutes of each other (Overleaf's history shows them as one entry);
+  - the save reaches Overleaf more than half an hour after the web edit;
+  - before the next check, the project's history gets more than about 200 further entries, or five or more further web edits that a Dropbox save followed.
+
+  The project's History on overleaf.com has the earlier versions, but if the project's owner is on Overleaf's free plan, it [shows only the last 24 hours](https://docs.overleaf.com/writing-and-editing/history-and-versioning) and labeled versions.
 - **Text that was already in sync is not watched.** An editor window that still holds an old version of a file, or a co-author whose Dropbox is behind, can overwrite newer text when it saves. The tool cannot tell that from a deliberate deletion, so it does not report it. The project's History on overleaf.com has the text, with the limit just mentioned.
 - **The tool does not merge.** If a file changed on both sides, one version ends up in the folder and the other in `backups/` or `conflicts/`, and somebody has to put them together.
-- **Some shell commands are invisible to the hook.** It works out which LaTeX files a Bash or PowerShell command reads and writes (quoted paths, `cd`, variables, loops, `*.tex` globs, `find … -exec`, heredocs). A command that names no LaTeX file is not seen, even if it changes some: a script or `make` that opens files itself, `git pull`, `git stash`, `cp -r`, `rsync`, `tar`, `sed -i … *`. A Python script that copies a whole folder into the project (`shutil.copytree`, or `cp -R` started from the script), or that takes the names of the files it writes from data, may not be recognised either, even if it also names a `.tex` file. Run `overleaf-sync-now sync` before those. A program the hook does not know counts as a write, so after a pull a harmless script can be blocked until the agent has read the files.
+- **Some shell commands are invisible to the hook.** It reads the command, the scripts that it runs (`python3 fix.py`, `bash build.sh`, `Rscript`, Stata do-files, MATLAB, notebooks, a Makefile or Snakefile) and what these import from files next to them, and it recognises `git pull`, `cp -r`, `rsync`, `tar` and `sed -i … *` in a project. It cannot see which files a script takes from its data (a list in a CSV file), what a compiled program, an installed package, `npm run` or another build tool (`just`, `tox`) does, which functions a MATLAB script calls from other files, or a script larger than 300 KB ([details](docs/architecture.md#the-pretooluse-hook)). Run `overleaf-sync-now sync`, or have the agent run it, before such a command, and look at the files it says it pulled: if the command then replaces one with its own text, the web edit is overwritten and no later check reports it.
+- **A harmless script can be blocked.** A script or program counts as a write unless the hook can tell that it only reads, so after a pull it can be blocked until the agent has read the pulled files.
 - **Dropbox translates the name of its `Apps` folder.** The names we could confirm are known (Aplicaciones, Applications, Applicazioni, Aplicativos, Aplikacje, 应用, 應用程式, アプリ, 앱, Приложения and a few more). If yours has another name, set `OVERLEAF_SYNC_APPS_DIR` to the folder that holds your Overleaf projects, for example under `env` in Claude Code's `settings.json`.
-- **Not every way to a file goes through the hook.** Files you mention with `@` in Claude Code are read without it, and so are files that an MCP server's tools open. For mentions there is a setting: with `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1` under `env` in your user settings (`~/.claude/settings.json`, not a project's; Claude Code 2.1.299 or later), Claude opens mentioned files with `Read`, which the hook checks. A later edit of such a file is still checked. Cursor, Grok Build, Devin and GitHub Copilot are not supported.
+- **Not every way to a file goes through the hook.** Files you mention with `@` in Claude Code are read without it, and so are files that an MCP server's tools open. For mentions there is a setting: with `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1` under `env` in your user settings (`~/.claude/settings.json`, not a project's; Claude Code 2.1.299 or later), Claude opens mentioned files with `Read`, which the hook checks. A later edit of such a file is still checked. Cursor (now Grok Build), Devin and GitHub Copilot are not supported, even if they load this hook from Claude Code's settings.
 - **Web-side deletes and renames are not mirrored locally.** The tool never deletes local files. A file deleted or renamed on overleaf.com stays on disk until Dropbox removes it; until then, AI edits to it are blocked (deleting it is allowed) and reads get a note.
-- **The `.overleaf-project` file in each project folder** holds the project id and no credentials. Dropbox copies it to your other computers. Overleaf's published code ignores dotfiles that come from Dropbox, so co-authors should not see it. A co-author could still add one on overleaf.com. If the one in your folder names a project with another name than the folder, although you have a project with the folder's name, the tool pulls nothing and asks you to run `link`. A copy of the folder inside `Apps/Overleaf` is not tied to the original's project: edits in it are blocked until Overleaf has created a project for it. If you rename a folder that you linked with `link`, and Overleaf makes a new project for the new name, edits are blocked until you run `link` again. A copy outside `Apps/Overleaf`, or the folder mounted somewhere else (a dev container, for example), is not checked, and the hook does not say so, until you run `link` there. If you had linked the original with `link`, the copy stays linked; delete the file there if you don't want that. `overleaf-sync-now uninstall --remove-markers` removes them.
+- **The `.overleaf-project` file in each project folder** holds the project id and no credentials. Dropbox copies it to your other computers. Overleaf's published code ignores dotfiles that come from Dropbox, so co-authors should not see it. Uninstalling with `overleaf-sync-now uninstall --remove-markers` removes these files, too.
+- **Copied and renamed project folders need attention.**
+  - A copy inside `Apps/Overleaf`: edits in it are blocked until Overleaf has created a project for it.
+  - The `.overleaf-project` file names one project, and you have another one with the folder's name (you renamed a folder that you had linked with `link`, or a co-author added such a file on overleaf.com): nothing is pulled and edits are blocked until you run `link`.
+  - A copy outside `Apps/Overleaf`, or the folder mounted somewhere else (a dev container, for example): it is **not checked**, and the hook does not say so, until you run `link` there. If you had linked the original with `link`, the copy stays linked; delete the `.overleaf-project` file there if you don't want that.
 - **No network, no refresh.** Offline, the hook cannot check Overleaf and lets the call through with a note, so the local copy may be stale. In Codex CLI's default sandbox the hook itself still runs with network access (Codex runs hooks outside the sandbox), but an `overleaf-sync-now sync` that the agent runs is sandboxed: approve running it outside the sandbox (it needs the network and write access to its data folder), or run it from a normal terminal.
 - **Codex CLI needs one manual step.** Codex skips new or changed hooks until you trust them with `/hooks`, and `status` cannot see whether you have. The Windows variant of the Codex hook (`commandWindows`) is untested.
 - **A hook that cannot start does not block the tool call** (the Claude Code and Codex default). Claude Code 2.1.295 and Codex 0.173, or later, accept `"onFailure": "block"` on the hook entry to block instead, and `install` keeps that setting. It then blocks *every* covered tool call, in any folder, while the tool is broken or being upgraded.
@@ -145,16 +165,16 @@ overleaf-sync-now login                                  # browser-assisted logi
 overleaf-sync-now setup                                  # auth wizard (auto-detect from existing browsers)
 overleaf-sync-now save-cookie                            # headless only: type the cookie at a hidden prompt yourself
 overleaf-sync-now sync [folder] [--wait]                 # refresh now; --wait lets fresh local saves age out first
-overleaf-sync-now sync --force <file|folder>             # take Overleaf's version of one file, or of all of them (local versions are backed up)
+overleaf-sync-now sync --force <file|project folder>     # take Overleaf's version of one file, or of all of them (local versions are backed up)
 overleaf-sync-now diff [folder|file]                     # compare with Overleaf, change nothing; exit code 0 equal, 1 different
-overleaf-sync-now status [folder] [--quick]              # cookie validity + linked project (source, name, trashed/archived flags, lastUpdated, cached toV)
+overleaf-sync-now status [folder] [--quick]              # data dir, login, linked project, last sync; --quick never looks in your browsers
 overleaf-sync-now projects [--refresh]                   # list projects with NAME | PROJECT_ID | FLAGS (T/A/DUP) | LAST_UPDATED, sorted by recency
 overleaf-sync-now doctor [folder]                        # full diagnostic, including a /updates probe
-overleaf-sync-now link <id> .                            # override auto-link with a marker file (warns if id is trashed/archived)
+overleaf-sync-now link <id> [folder]                     # link a folder to a project by hand; `projects` lists the ids
 overleaf-sync-now uninstall [--remove-markers] [FOLDER...]  # remove skill + hooks, list what's left (markers, cookies, backups, browser)
 ```
 
-`sync`, `diff` and `status` default to the current directory. Run `overleaf-sync-now --help` for full usage. `install` and `uninstall` follow `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when you keep the Claude Code or Codex configuration somewhere other than `~/.claude` / `~/.codex`.
+`sync`, `diff`, `status` and `link` default to the current directory. Run `overleaf-sync-now --help` for full usage. `install` and `uninstall` follow `CLAUDE_CONFIG_DIR` and `CODEX_HOME` when you keep the Claude Code or Codex configuration somewhere other than `~/.claude` / `~/.codex`.
 
 ---
 
@@ -172,7 +192,7 @@ overleaf-sync-now uninstall [--remove-markers] [FOLDER...]  # remove skill + hoo
 
 ## Related projects
 
-Many tools connect Overleaf to local files or to an agent. This table covers the ones we looked at, as of 24 December 2026.
+Many tools connect Overleaf to local files or to an agent. This table covers the ones we looked at, as of 25 December 2026.
 
 | Tool | How it works with your files | Checks by itself before an agent's edit? |
 |---|---|---|
