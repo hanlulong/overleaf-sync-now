@@ -4415,6 +4415,23 @@ class CommandWithoutNamesTests(SimTest):
                     self.hook("Read", "tables/t2.tex")
                     self.later(200)
 
+    def test_a_script_with_the_folder_in_a_variable(self):
+        """It names its file, so an edit elsewhere in the paper does not stop it."""
+        paper, near = self.folder.as_posix(), os.path.relpath(self.folder, self.code).replace(os.sep, "/")
+        self.put(self.code, {
+            "a.do": f'global paper "{paper}"\nesttab using "$paper/tables/t1.tex", replace\n',
+            "b.do": f'global paper "{near}"\nglobal tables "$paper/tables"\nesttab using "$tables/t1.tex", replace\n',
+            "c.py": f"PAPER = '{near}'\nwith open(f'{{PAPER}}/tables/t1.tex', 'w') as f:\n    f.write('x')\n",
+            "d.R": f'paper <- "{paper}"\nwriteLines("x", glue("{{paper}}/tables/t1.tex"))\n'})
+        scripts = ("stata-mp -b do a.do", "stata -b do b.do", "python3 c.py", "Rscript d.R")
+        for changed, code in (("refs.bib", 0), ("tables/t1.tex", 2)):
+            for command in scripts:
+                with self.subTest(changed=changed, command=command):
+                    self.ol.web_append(changed, "WEB")
+                    self.later(300)
+                    self.assertEqual(self.run_in(self.code, command), code)
+                    self.hook("Read", changed)
+
     def test_files_that_a_script_makes_and_the_command_copies(self):
         self.put(self.code, {"gen.py": "for n in names:\n    open(f'out/tables/{n}.tex', 'w').write('x')\n"})
         self.ol.web_append("refs.bib", "WEB")

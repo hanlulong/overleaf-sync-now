@@ -1136,7 +1136,7 @@ class NoNameTests(unittest.TestCase):
         ("unzip new.zip", ALL), ("tar xzf new.tgz", ALL))
     NEXT_TO_IT = (
         ("python3 export.py", "tables/t1.tex"), ("python3 loop.py", ALL), ("python3 scripts/up.py", "main.tex"),
-        ("stata -b do an.do", ALL), ("stata-mp -b do an", ALL), ("stata-se -e do master.do", ALL), ("Rscript an.R", "tables/t1.tex"),
+        ("stata -b do an.do", "tables/t1.tex"), ("stata-mp -b do an", "tables/t1.tex"), ("stata-se -e do master.do", "tables/t1.tex"), ("Rscript an.R", "tables/t1.tex"),
         ("bash deploy.sh", ALL), ("./gen.sh", "tables/t1.tex"), ("python3 -m pkg.mk", "tables/t1.tex"),
         ("source env.sh; cp out/* $OUT/", "tables/t1.tex"),
         ("jupyter nbconvert --execute nb.ipynb", "main.tex"), ("cp -r out/. @/P/tables", "tables/t1.tex|tables/out/t1.tex"),

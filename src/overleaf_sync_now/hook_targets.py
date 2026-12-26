@@ -1109,6 +1109,10 @@ _CODE_BUILDS_RE = re.compile(
 _CODE_BELOW_RE = re.compile(r"[\"'`][$#]?\{[^{}\n]{1,80}\}/([^\"'`{}\n]{1,200})(?=([\"'`]|/[$#]?\{))")
 _CODE_START_RE = re.compile(r"[$#]?\{[^{}\s]{1,80}\}/")
 _CODE_ROOT_RE = re.compile(r"(?:[$#]?\{[^{}\n]{1,80}\}|\$\w+|`\w+'|%s)/")   # f"{PAPER}/a.tex", "$paper/a.tex"
+# `PAPER = Path("/x/Paper")`, `paper <- "/x/Paper"`, `global paper "/x/Paper"`: (name, name, quote, folder).
+_CODE_SET_RE = re.compile(
+    r"(?:\b(?:gl(?:obal)?|loc(?:al)?)[ \t]+(\w+)[ \t]+|(?<![\w.])(\w+)[ \t]*(?:=|<-)[ \t]*(?:[\w.]{0,30}\(|r)?)"
+    r"([\"'])((?:[/~.\w]|[A-Za-z]:/)[^\"'`$\\{}\n]{0,300})\3\)?(?:\.\w{1,20}\(\))?[ \t]*;?[ \t]*(?:(?:#|//)[^\n]*)?$", re.MULTILINE)
 _CODE_COPY_RE = re.compile(r"\b(?:copy\w*|move|rename|install|cp|mv|os\.replace)\b")
 # Code that copies into a folder that only a name says: copytree("out", PAPER), f"cp -r out/. {P}/", ["cp", "-r", "out", P].
 _CODE_PUTS_RE = re.compile(
@@ -2272,6 +2276,9 @@ class _Command:
             python = values[-1].lower().endswith((".py", ".ipynb"))
             if python:
                 text = _CODE_ATTRIBUTE_RE.sub("", text)
+            text = self.with_folders(text)
+            if values[-1].lower().endswith(".do"):
+                text = re.sub(r"`(\w+)'", r"{\1}", text)   # "/x/Paper/tables/`v'.tex"
         else:   # what the code given to it imports
             code = "\n".join([*texts, *(_plain(a) for a in args if re.search(r"[\s;(]", _plain(a)))])
             text = self.with_sources("", code)[len(code):] if _INTERPRETER_RE.fullmatch(prog) and code else ""
@@ -2289,6 +2296,25 @@ class _Command:
                 places = [*folders, *([p for f in folders for p in (f.parent, f.parent.parent)] if _CODE_ABOVE_RE.search(text) else [])]
         self.known[key] = text, list(dict.fromkeys(places))
         return self.known[key]
+
+    def with_folders(self, text):
+        """The text of a script with the folder in place of a variable that holds it:
+        "$paper/tables/a.tex", f"{PAPER}/tables/a.tex", "`out'/a.tex"."""
+        for _ in range(3 * (len(text) < 100_000)):   # `global tables "$paper/tables"`
+            folders, old = {}, text
+            for m in itertools.islice(_CODE_SET_RE.finditer(text), 20):
+                folders.setdefault(m.group(1) or m.group(2), []).append(m.group(4).rstrip("/"))
+            for name, values in folders.items():
+                used = re.compile(rf"(?:[$#]?\{{{name}\}}|\${name}|`{name}')(?=/)")
+                there = {v for v in values if v and self.folder_of(v.translate(_QUOTED))}
+                # Nothing else may give it a value: not `PAPER = sys.argv[1]`, a loop or a parameter.
+                if len(there) == 1 and used.search(text) and len(values) == len(re.findall(
+                        rf"\b(?:(?:gl(?:obal)?|loc(?:al)?|as)[ \t]+|for\w*[ \t(]+){name}\b|->[ \t]*{name}\b"
+                        rf"|\b(?:def|function|lambda)\b[^\n]{{0,300}}\b{name}\b|\b{name}\b[ \t]*(?:,[^=\n]{{0,200}})?(?:=(?!=)|<-|:)", text)):
+                    text = used.sub(lambda _, v=min(there): v, text)
+            if text == old:
+                break
+        return text
 
     def mentioned_scripts(self, prog, texts):
         """Texts it wrote into files that a program may read: `python3 -m fix`,
