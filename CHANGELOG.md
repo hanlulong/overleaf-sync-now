@@ -17,28 +17,28 @@ hooks themselves are the same as in 0.6.0.
 - **Commands that name no LaTeX file were not checked at all.** `python3 export.py`,
   `bash build.sh`, `make`, `git pull`, `cp -r out/ tables/`, `tar x` or
   `sed -i s/a/b/ *` could overwrite a co-author's fresh edit. The hook now reads the
-  scripts that a command runs (Python, R, Stata, MATLAB, shell, PowerShell, batch files,
-  notebooks and others, with the files next to them that they import, the Makefile and
-  the Snakefile), and it recognises commands that change files in a folder or git
-  repository with LaTeX files in it, also when a project that you linked by hand is one
-  of its folders. It pulls
-  first and blocks the command while there is a pulled file, which it would replace,
-  that the agent has not read. A script that compiles the document gets the newest
-  text, too. File names that a script takes from its data stay invisible. For MATLAB,
-  only the file named in the command is read, not the functions it calls from other files.
+  scripts that a command runs (Python, R, Stata, MATLAB, shell, PowerShell, batch
+  files, notebooks and others, with the files next to them that they import, the
+  Makefile and the Snakefile), and it recognises commands that change files in a
+  folder or git repository with LaTeX files in it, also when a project that you linked
+  by hand is one of its folders. It pulls first and blocks the command while there is
+  a pulled file, which it would replace, that the agent has not read. A script that
+  compiles the document gets the newest text, too. File names that a script takes from
+  its data stay invisible. For MATLAB, only the file named in the command is read, not
+  the functions it calls from other files.
 - **Files that the same command had just made were not expected in a copy.** After
   `python3 gen.py && cp out/*.tex tables/`, only the files that `out/` had before were
   checked. Now all `.tex` files in `tables/` are.
-- **A script that copies a folder into the project was not recognised** when its
-  code is in the command itself and also named a `.tex` file, for example
-  `shutil.copytree(new, "tables")` followed by an edit of `main.tex`. Only `main.tex` was guarded, so a co-author's fresh
-  edit in `tables/` could be overwritten without a warning. The LaTeX files in a
-  folder that a script names are guarded now, unless the script shows which file
-  it writes there. The same goes for file names that it takes from data
-  (`open("tables/" + name, "w")`), for `cp -R` and `rsync` started from a script,
-  for scripts that rewrite the files a document includes with `\input`, for
-  JavaScript names such as `` `sections/${n}.tex` ``, and for a file name given as
-  an argument when the script itself adds the folder.
+- **A script that copies a folder into the project was not recognised** when its code
+  is in the command itself and also named a `.tex` file, for example
+  `shutil.copytree(new, "tables")` followed by an edit of `main.tex`. Only `main.tex`
+  was guarded, so a co-author's fresh edit in `tables/` could be overwritten without a
+  warning. The LaTeX files in a folder that a script names are guarded now, unless the
+  script shows which file it writes there. The same goes for file names that it takes
+  from data (`open("tables/" + name, "w")`), for `cp -R` and `rsync` started from a
+  script, for scripts that rewrite the files a document includes with `\input`, for
+  JavaScript names such as `` `sections/${n}.tex` ``, and for a file name given as an
+  argument when the script itself adds the folder.
 - **Some web edits were lost without a report.** Overleaf replaces a file with what
   Dropbox uploads, so a web edit made while the agent works can still be lost; the
   tool reports that at a later check ([issue #2](https://github.com/hanlulong/overleaf-sync-now/issues/2)).

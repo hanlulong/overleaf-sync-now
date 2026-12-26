@@ -1759,6 +1759,8 @@ class LargeScriptTests(unittest.TestCase):
 
 class SpeedTests(PlanCase):
     """A hook that runs into its time limit lets the write through."""
+    LIMIT = 10 if os.name == "nt" else 5   # seconds; GitHub's Windows machines are about three times slower
+
     def test_large_commands(self):
         blob = base64.b64encode(random.Random(1).randbytes(300000)).decode()
         texts = {
@@ -1781,7 +1783,7 @@ class SpeedTests(PlanCase):
                         data = {"tool_name": tool, "cwd": str(self.paper), "tool_input": {"command": form % text}}
                         start = time.process_time()   # not slowed down by a busy test machine
                         plan = cli._hook_plan(data)
-                        self.assertLess(time.process_time() - start, 5)
+                        self.assertLess(time.process_time() - start, self.LIMIT)
                         self.assertEqual(plan.kind, "read" if form.startswith("awk") and not plan.whole else "write")
 
     def test_a_script_that_runs_again_and_again(self):
@@ -1789,7 +1791,7 @@ class SpeedTests(PlanCase):
             with self.subTest(run=run):
                 start = time.process_time()
                 plan = self.plan(f"cat > f <<'E'\n{lines}E\n" + run * 2000)
-                self.assertLess(time.process_time() - start, 5)
+                self.assertLess(time.process_time() - start, self.LIMIT)
                 self.assertEqual((plan.kind, plan.whole), ("write", True))
 
     def test_the_file_after_a_blob_is_still_seen(self):
