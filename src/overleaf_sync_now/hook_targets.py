@@ -2336,7 +2336,7 @@ class _Command:
         if key not in self.known:   # one script can run a hundred times
             self.spots = False
             self.known[key] = self.code_files(text, dirs, args, places)
-            self.placed.update([text] if self.spots and not _CODE_PUTS_RE.search(text) else ())
+            self.placed.update([text] if self.spots and not (_CODE_PUTS_RE.search(text) or _climbs(text)) else ())
         return self.known[key]
 
     def code_files(self, text, dirs, args, places):
@@ -3446,6 +3446,16 @@ def _opens_to_write(text):
                 map(_CODE_READING_RE.fullmatch, args if m.group(1) else args[1:])):
             return True
     return False
+
+
+def _climbs(text):
+    """Whether code goes from a folder to the one above, but not from its own: `TABLES.parent / "sections"`."""
+    own = set()
+    for m in itertools.islice(re.finditer(r"^[ \t]*(\w+)[ \t]*=([^\n]{0,400})", text, re.MULTILINE), 2000):
+        if "__file__" in m.group(2) or own.intersection(re.findall(r"\w+", m.group(2))):
+            own.add(m.group(1))
+    return any((m.group(1) or m.group(2)) not in own for m in itertools.islice(re.finditer(
+        r"(?<![\w.)])(\w+)\.parent\b(?!\.mkdir)|\bjoin\([ \t]*(\w+),[ \t]*[\"']\.\.[/\"']", text), 200))
 
 
 def _moves_files(text):

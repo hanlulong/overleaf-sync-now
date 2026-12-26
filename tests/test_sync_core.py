@@ -4386,7 +4386,8 @@ class CommandWithoutNamesTests(SimTest):
         loop = "for n in names:\n    open(f'{P}/tables/{n}.tex', 'w').write('x')\n"
         scripts = (f"P = '{paper}'\n{loop}open(f'{{P}}/main.tex', 'w').write('x')\n",
                    f"P = Path('{paper}')\ndef save(folder, n):\n    (folder / f'{{n}}.tex').write_text('x')\nsave(P / 'tables', 't1')\nsave(P, 'main')\n",
-                   f"P = '{paper}'\n{loop}for n in ('main', 'numbers'):\n    open(f'{{P}}/{{n}}.tex', 'w').write('x')\n")
+                   f"P = '{paper}'\n{loop}for n in ('main', 'numbers'):\n    open(f'{{P}}/{{n}}.tex', 'w').write('x')\n",
+                   f"T = Path('{paper}/tables')\nfor n in names:\n    (T.parent / f'{{n}}.tex').write_text('x')\n")
         for i, text in enumerate(scripts):
             with self.subTest(script=text):
                 self.put(self.code, {f"s{i}.py": text})
@@ -4417,10 +4418,11 @@ class CommandWithoutNamesTests(SimTest):
 
     def test_a_script_with_the_folder_in_a_variable(self):
         """It names its file, so an edit elsewhere in the paper does not stop it."""
+        eol = "\r\n" if os.linesep == "\n" else "\n"      # each system reads files of the other one
         paper, near = self.folder.as_posix(), os.path.relpath(self.folder, self.code).replace(os.sep, "/")
         self.put(self.code, {
             "a.do": f'global paper "{paper}"\nesttab using "$paper/tables/t1.tex", replace\n',
-            "b.do": f'global paper "{near}"\r\nglobal tables "$paper/tables"\nesttab using "$tables/t1.tex", replace\n',
+            "b.do": f'global paper "{near}"{eol}global tables "$paper/tables"\nesttab using "$tables/t1.tex", replace\n',
             "c.py": f"PAPER = '{near}'\nwith open(f'{{PAPER}}/tables/t1.tex', 'w') as f:\n    f.write('x')\n",
             "d.R": f'paper <- "{paper}"\nwriteLines("x", glue("{{paper}}/tables/t1.tex"))\n'})
         scripts = ("stata-mp -b do a.do", "stata -b do b.do", "python3 c.py", "Rscript d.R")
