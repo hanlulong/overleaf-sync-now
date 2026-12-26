@@ -1253,6 +1253,9 @@ class ScriptShapeTests(unittest.TestCase):
         ("papermill s/nb.ipynb o.ipynb", {"s/nb.ipynb": NOTEBOOK % "open('../../P/main.tex', 'w')"}, "main.tex"))
     # what else a script takes from its folder
     SOURCES = (
+        ("stata -b do master.do", {"master.do": "".join(f"do s{i}.do\n" for i in range(20)) + "do tables.do\n",
+                                   **{f"s{i}.do": "gen x = 1\n" for i in range(20)}, **TABLES}, T1),
+        ("python3 a.py", {"a.py": "import big\nprint(len(open('@P/tables/t1.tex').read()))\n", "big.py": "# x\n" * 80_000}, T1),
         ("python3 rel.py", {"rel.py": "from pk.tables import run\nrun()\n", "pk/tables.py": "from .config import PAPER\nto_latex(PAPER / 'tables' / 't1.tex')\n",
                             "pk/config.py": "PAPER = Path('@P')\n"}, T1),
         ("python3 -m pk.tables", {"pk/tables.py": "from . import config\nto_latex(config.PAPER / 'tables' / 't1.tex')\n", "pk/config.py": "PAPER = Path('@P')\n"}, T1),
@@ -1269,6 +1272,7 @@ class ScriptShapeTests(unittest.TestCase):
         ("python3 a.py", {"a.py": "load_dotenv()\nto_latex(os.environ['PAPER'] + '/tables/t1.tex')\n", ".env": "PAPER=@P\n"}, T1),
         ("source .env && cp out/tables/t1.tex $PAPER/tables/", {".env": "PAPER=@P\n"}, T1),
         ("stata -b do master.do", {"master.do": 'global code "@C"\nquietly do "$code/tables.do"\n', **TABLES}, T1),
+        ("stata -b do master.do", {"master.do": "quietly do tables\n", **TABLES}, T1),
         ("stata -b do master.do", {"master.do": "do code/tables\n", "code/tables.do": TABLES["tables.do"]}, T1),
         ("stata-mp -q < tables.do", TABLES, T1),
         ("stata -b do x.do", {"x.do": 'global paper @P\nesttab using "$paper/tables/t1.tex", replace\n'}, ALL),
@@ -1301,6 +1305,7 @@ class ScriptShapeTests(unittest.TestCase):
         ("python3 -c 'print(1)' > log.txt; cp out/tables/*.tex @P/tables/", {}, "tables/t1.tex|tables/t2.tex"),
         ("source env.sh; cp out/tables/* $TAB/", {"env.sh": "TAB=@P/tables\n"}, "tables/t1.tex|tables/t2.tex"),
         ("cp -r --parents out/tables @P/", {}, ALL), ("rsync -aR out/tables @P", {}, ALL),
+        ("=source ../C/up.sh && grep -c m main.tex", {"up.sh": "cp out/tables/t1.tex @P/tables/t1.tex\n./gen\n"}, ALL),
         ("bash pub.sh @P", {"pub.sh": 'rsync -a out/tables/ "$1/tables/"\n'}, T1),
         ("put() { cp \"$1\" \"@P/tables/$2\"; }; put out/tables/t1.tex t1.tex", {}, ALL),
         ("find out/tables -type f | while read -r f; do cp \"$f\" \"@P/tables/$(basename \"$f\")\"; done", {}, ALL),
@@ -1376,6 +1381,17 @@ class ScriptShapeTests(unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertEqual(self.look(command, files), ("write", set(names.split("|"))))
 
+    def test_a_folder_with_a_link_in_it(self):
+        """`cp -r` follows it on some computers, so the copy may write other files, too."""
+        self.look("ls", {"new/intro.tex": "n"})
+        try:
+            (self.base / "C/out/sections").symlink_to(self.base / "C/new", target_is_directory=True)
+        except OSError:
+            self.skipTest("no right to make links")
+        command = self.fill("cp -r out/. @P/; ls @P/main.tex")
+        plan = cli._hook_plan({"tool_name": "Bash", "cwd": str(self.base / "C"), "tool_input": {"command": command}})
+        self.assertTrue(plan.whole and any(w and cli._real_path(p) == self.base / "P" for p, w in plan.folders), plan)
+
     def test_what_changes_nothing_is_left_alone(self):
         for command, files in self.NOTHING:
             with self.subTest(command=command):
@@ -1446,6 +1462,7 @@ class DeleteExemptionTests(PlanCase):
             with self.subTest(command=command):
                 self.assertEqual(self.deletes(command), {cli._path_key(self.paper / "old.tex")})
         self.assertTrue(self.deletes("Remove-Item old.tex", tool="PowerShell"))
+        self.assertTrue(self.deletes("rm -rf sections; python3 hello.py"))
 
     def test_may_put_the_file_back(self):
         for command in ("rm old.tex # start over\necho x > old.tex", "rm old.tex; mv /tmp/old.tex .",

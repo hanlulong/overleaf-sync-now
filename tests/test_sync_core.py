@@ -2103,11 +2103,11 @@ class OverwrittenWebEditTests(SimTest):
         self.hook("Edit", "main.tex")
         self.patch("_update_json_map", self.refuse_late(cli._update_json_map))
         self.later(5)
-        self.hook("Edit", "main.tex")               # the same text
+        self.assertEqual(self.hook("Edit", "main.tex")[0], 0)   # the same text
         self.later(1800)
         self.append("b.tex", "Old.")
         self.later(1800)
-        self.hook("Edit", "b.tex")                  # saved too long ago to be on its way
+        self.assertEqual(self.hook("Edit", "b.tex")[0], 0)      # saved too long ago to be on its way
 
     def refuse_late(self, update):
         def change(path, *a):
@@ -4290,13 +4290,28 @@ class CommandWithoutNamesTests(SimTest):
 
     def test_a_paper_in_a_folder_of_a_repository(self):
         """`git pull` changes the paper although the command names only the repository."""
-        for command in ("git pull", "git stash", "tar xzf new.tgz", "unzip -o new.zip", "git -C . reset --hard"):
+        dropbox, repo = self.folder.parent.parent.parent, self.data.parent / "repo"
+        self.put(repo.parent, {"repo/.git/HEAD": "", "other/.git/HEAD": "", "other/notes.tex": "n\n"})
+        commands = ("git pull", "git stash", "tar xzf new.tgz", "unzip -o new.zip", "git -C . reset --hard")
+        self.ol.web_append("main.tex", "WEB")
+        self.later(300)
+        for command in commands:   # they don't change the projects in Apps/Overleaf
+            self.assertEqual(self.run_in(dropbox, command), 0)
+        self.folder = self.folder.rename(repo / "paper")   # linked by hand
+        (self.data / "folders.json").write_text(json.dumps({PID: str(self.folder)}))
+        self.hook("Read", "main.tex")
+        self.later(60)
+        for command in commands:
             with self.subTest(command=command):
                 self.ol.web_append("main.tex", command)
                 self.later(300)
-                self.assertEqual(self.run_in(self.folder.parent.parent, command), 2)
+                self.assertEqual(self.run_in(repo, command), 2)
                 self.hook("Read", "main.tex")
-                self.assertEqual(self.run_in(self.folder.parent.parent, command), 0)
+                self.assertEqual(self.run_in(repo, command), 0)
+        self.ol.web_append("main.tex", "MORE")
+        self.later(300)
+        for command in ("cd other && git pull", "git -C other pull"):
+            self.assertEqual(self.run_in(repo.parent, command), 0)
         self.assertEqual(self.run_in(self.code, "git pull"), 0)
 
     def put_loop(self):
@@ -4322,6 +4337,25 @@ class CommandWithoutNamesTests(SimTest):
         self.later(5)
         self.assertEqual(self.run_in(self.code, "python3 loop.py"), 2)
         self.assertIn("WEB", self.read("tables/t2.tex"))
+
+    def test_a_file_that_somebody_is_typing_in_and_the_script_does_not_write(self):
+        """Pulling it would send it back to Overleaf, over what is typed meanwhile."""
+        self.put_loop()
+        paper = self.folder.as_posix()
+        self.put(self.code, {
+            "path.py": f"PAPER = Path('{paper}')\nfor n in names:\n    (PAPER / 'tables' / f'{{n}}.tex').write_text('x')\n",
+            "Makefile": f"tables:\n\tpython3 gen.py\n\tcp out/tables/*.tex '{paper}/tables/'\n"})
+        for command in ("python3 path.py", "make tables", f"python3 gen.py; cp -r out/tables/ '{paper}/tables/'"):
+            with self.subTest(command=command):
+                self.ol.web_append("refs.bib", "TYPING")
+                self.later(5)
+                self.assertEqual(self.run_in(self.code, command), 0)
+                self.assertNotIn("TYPING", self.read("refs.bib"))
+        self.put(self.code, {"all.py": f"for f in Path('{paper}').rglob('*.tex'):\n    f.write_text(fix(f.read_text()))\n"})
+        self.ol.web_append("main.tex", "TYPING")
+        self.later(5)
+        self.assertEqual(self.run_in(self.code, "python3 all.py"), 2)
+        self.assertIn("TYPING", self.read("main.tex"))
 
     def test_text_that_was_pulled_earlier_and_not_read(self):
         """What a copied folder or a script names does not stand for all that the command changes."""

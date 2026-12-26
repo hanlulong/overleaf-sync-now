@@ -1894,7 +1894,7 @@ def _note_local_saves(key, folder, stamps):
     recent = [p for p, stamp in stamps.items() if stamp and _fresh(stamp[0] / 1e9, DROPBOX_DELIVERY_SECONDS)]
     if not recent:
         return
-    recent = sorted(recent, key=stamps.get, reverse=True)[:20]  # a command can name the whole project
+    recent = sorted(recent, key=stamps.get, reverse=True)[:200]  # a command can name the whole project
     noted, new = _late_texts(key), {}
     for path, rel in _overleaf_names(key, folder, recent, {}).items():
         try:
@@ -5646,9 +5646,12 @@ def _project_folders(root):
 
 
 def _linked_below(root):
-    """The folders below `root` that somebody linked by hand."""
-    linked = [pathlib.Path(d) for d in _load_json_map(_folders_file()).values() if isinstance(d, str)]
-    return [d for d in linked if d != root and d.is_relative_to(root) and d.is_dir()]
+    """The folders below `root` that belong to a project, those that somebody linked by hand as well."""
+    # folders.json has the first copy of a project, once it was checked; `link` notes each folder at once.
+    linked = [d for d in _load_json_map(_folders_file()).values() if isinstance(d, str)]
+    linked += [key.partition(" ")[2] for key in _load_json_map(_links_file()) if " " in key and key[:1] != "?"]
+    return [d for d in map(pathlib.Path, dict.fromkeys(linked))
+            if d != root and d.is_relative_to(root) and (d / PROJECT_MARKER).is_file()]
 
 
 def _unclear_folders(unclear, detail, tool):
@@ -5676,7 +5679,8 @@ def _hook_resolve(plan, tool):
     """Group what the call touches by project. Returns (projects, blocks,
     notes); projects is {sync key: {"pid", "folder", "targets": [files],
     "written": [those of them it may write], "named": whether the call itself
-    names one of them, "all": the guards must look at every LaTeX file}}."""
+    names one of them, "all": the guards must look at every LaTeX file, "areas":
+    the folders in the project that a script writes to, as far as they are known}}."""
     is_write = plan.kind == "write"
     projects, blocks, notes = {}, [], []
     results, reported = {}, set()
@@ -5688,6 +5692,7 @@ def _hook_resolve(plan, tool):
     points += [(_real_path(p), "folder", plan.whole and may_write) for p, may_write in plan.folders]
     written = {_real_path(p) for p in written}
     named = {_real_path(p) for p in set(plan.paths) - set(plan.derived)}
+    into = {_real_path(p) for p in plan.into}
     if plan.cwd is not None:
         points.append((_real_path(plan.cwd), "folder",
                        plan.whole and plan.here or not (plan.paths or plan.folders)))
@@ -5705,7 +5710,9 @@ def _hook_resolve(plan, tool):
         # `git pull` in a repository that has the paper in one of its folders
         home = _real_path(pathlib.Path.home())
         roots = {_real_path(r) for r in [*(p for p, may_write in plan.folders if may_write), *[plan.cwd] * plan.here] if r}
-        below |= {_real_path(d) for root in roots - {home, *home.parents} for d in _linked_below(root)}
+        # ... but nothing is unpacked in the Dropbox folder to change the projects in Apps/Overleaf.
+        below |= {d for root in roots - {home, *home.parents} for d in map(_real_path, _linked_below(root))
+                  if _apps_overleaf_folder(d) is None}
     points += [(p, "folder", True) for p in sorted(below)]
     unclear, detail = {}, None
     # A folder is reported once, so start with what may be written.
@@ -5731,13 +5738,15 @@ def _hook_resolve(plan, tool):
             key = _sync_key(pid, folder)
             entry = projects.setdefault(key,
                                         {"key": key, "pid": pid, "folder": folder, "targets": [],
-                                              "written": [], "named": False, "all": False})
+                                              "written": [], "named": False, "all": False, "areas": set()})
             if what == "file":
                 entry["targets"].append(point)
                 entry["named"] = entry["named"] or point in named
                 if point in written:
                     entry["written"].append(point)
             entry["all"] = entry["all"] or (is_write and what == "folder" and may_write)
+            if point in into:
+                entry["areas"].add(_rel_posix(point, folder))
             continue
         if reason == "unmanaged":
             notes += _unprotected_note_once(point)
@@ -5777,6 +5786,9 @@ def _hook_resolve(plan, tool):
                          f"\n[overleaf-sync-now] {tool} allowed, but the local copy "
                          f"may be stale; edits will be blocked until this is fixed.")
     for entry in projects.values():
+        # f"{PAPER}/tables/{n}.tex" names PAPER as well, but `git pull` in PAPER changes all of it.
+        top = entry["areas"] & {None, "."}
+        entry["areas"] = set() if top and not plan.anywhere else entry["areas"] - top
         if unknown and not entry["all"]:
             # `cat <project>/main.tex; python3 fix.py` in another folder: the
             # script may write any file that the command names.
@@ -5971,11 +5983,16 @@ def _wanted(entry, which="written"):
     """The files a call may write ("targets": or read), as paths in the project;
     None = any LaTeX file, when the command does not name its targets. One that
     names some of them (`python3 x.py > table.tex`) needs only those pulled, but
-    names that only a script has (`python3 x.py`) do not stand for all it writes."""
+    names that only a script has (`python3 x.py`) do not stand for all it writes:
+    it needs all files in the folders it writes to, too."""
+    inside = set()
     if entry["all"] and not (which == "targets" and entry["written"] and entry["named"]):
-        return None
+        if which != "targets" or not entry["areas"]:
+            return None
+        known = {*_known_digests(entry["key"]), *_left_files(entry["key"]), *_local_files(entry["folder"])}
+        inside = {rel for rel in known if any(rel.startswith(f"{area}/") for area in entry["areas"])}
     names = _overleaf_names(entry["key"], entry["folder"], entry[which], entry.get("report") or {})
-    return set(names.values()) - {None}
+    return {*names.values(), *inside} - {None}
 
 
 def _asked_file():
