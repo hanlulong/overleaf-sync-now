@@ -1756,7 +1756,7 @@ class _Command:
         if path in self.folders or (len(self.folders) < _MAX_WORDS and self.is_dir(path)
                                     and str(path) != os.path.normpath(str(self.cwd))):
             self.folders[path] = self.folders.get(path, False) or may_write
-            self.spots = self.spots or may_write
+            self.spots = self.spots or self.spots is not None and may_write
 
     def glob(self, value, dirs=None, names=False):
         """(matching LaTeX files, whether that is surely all of them). With
@@ -2112,7 +2112,7 @@ class _Command:
             known = self.scripts.setdefault(path, [])
             if append and known or len(known) >= _MAX_DIRS:
                 more = "\n".join(["", *texts])   # `cat "$a" >> "$b"`, over and over, can double both
-                known[:] = [old + more * (len(old) + len(more) <= _MAX_SCRIPT) for old in known]
+                known[:] = [old + more * (len(old) + len(more) <= _MAX_SCRIPT // 5) for old in known]
             else:
                 known += [t for t in texts if t not in known and len(t) <= _MAX_SCRIPT]
 
@@ -2330,7 +2330,7 @@ class _Command:
         if key not in self.known:   # one script can run a hundred times
             self.spots = False
             self.known[key] = self.code_files(text, dirs, args, places)
-            self.placed.update([text] * (self.spots and not _CODE_PUTS_RE.search(text)))
+            self.placed.update([text] if self.spots and not _CODE_PUTS_RE.search(text) else ())
         return self.known[key]
 
     def code_files(self, text, dirs, args, places):
@@ -2398,6 +2398,9 @@ class _Command:
         filled += self.joined(starts, below)[len(starts):] if below else []
         for folder in filled:
             self.folder(folder, True)
+        plain = list(map(self.plain_path, filled))
+        if any(f in d.parents for f in plain for d in [*plain, *map(self.plain_path, [*into, *within])]):
+            self.spots = None   # `cp -r out/. PAPER/` besides "PAPER/tables"
         dirs += within
         here = [d for d in self.dirs if d in into or {".", "./"}.intersection(strings)]
         named = {d: [d, *(p for p in within if d in p.parents)] for d in [*starts, *here] if d != d.parent}
